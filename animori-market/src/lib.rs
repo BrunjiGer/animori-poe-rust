@@ -145,6 +145,16 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     c
 });
 
+pub fn unique_names_for_base(base: &str) -> Vec<&'static str> {
+    let mut names: Vec<_> = CATALOG.named_bases.iter().filter_map(|entry| {
+        let (name, ty) = entry.split_once('\u{1f}')?;
+        ty.eq_ignore_ascii_case(base).then_some(name)
+    }).collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 fn normalize(s: &str) -> String {
     s.replace("+#", "#")
         .replace("-#", "#")
@@ -953,6 +963,9 @@ fn build(item: &Item, selected: &[Choice], exact_base: bool, in_person: bool) ->
         filter["type_filters"]["filters"]["rarity"]["option"] =
             json!(if item.magic { "magic" } else { "rare" });
     }
+    if item.unique && q.get("name").is_none() {
+        filter["type_filters"]["filters"]["rarity"]["option"] = json!("unique");
+    }
     let mut stats = Vec::new();
     let mut groups = Vec::new();
     for choice in selected {
@@ -1403,6 +1416,34 @@ mod tests {
                 .is_none()
         );
     }
+    #[test]
+    fn unnamed_diamond_search_is_unique_and_exact_base() {
+        let diamond = parse("Item Class: Jewels\nRarity: Unique\nDiamond\n--------\nUnidentified").unwrap();
+        assert!(diamond.unidentified);
+        let names = unique_names_for_base(&diamond.base);
+        assert!(names.contains(&"From Nothing") && names.contains(&"Megalomaniac"));
+        assert!(!names.contains(&"Against the Darkness"));
+        let q = build(&diamond, &[], true, false);
+        assert_eq!(q["query"]["type"], "Diamond");
+        assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "unique");
+        assert!(q["query"]["name"].is_null());
+        let named = Item {name: Some("From Nothing".into()), ..diamond};
+        let q = build(&named, &[], true, false);
+        assert_eq!(q["query"]["name"], "From Nothing");
+        assert_eq!(q["query"]["type"], "Diamond");
+    }
+
+    #[test]
+    fn blocked_hit_stat_preserves_max_only() {
+        let shield = parse("Item Class: Shields\nRarity: Unique\nSvalinn\nCrucible Tower Shield\n--------\nYou take 2% of damage from Blocked Hits").unwrap();
+        let f = shield.mods.iter().find(|m|m.roll==Some(2.)).unwrap();
+        assert_eq!(f.id, "explicit.stat_2905515354");
+        let q = build(&shield, &[Choice {id:f.id.clone(), min:None, max:Some(2.0)}], true, false);
+        let v = &q["query"]["stats"][0]["filters"][0]["value"];
+        assert!(v["min"].is_null());
+        assert_eq!(v["max"].as_f64(),Some(2.0));
+    }
+
     #[test]
     fn bad_input_unique_and_currency() {
         assert!(parse("stale clipboard").is_none());

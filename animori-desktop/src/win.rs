@@ -677,7 +677,11 @@ impl App {
     }
     unsafe fn current_query(&self) -> Result<Value, String> {
         let fs = self.local_filters()?;
-        market::query_with_options(&self.item,&fs,self.exact_base,self.listing_options())
+        let mut item = self.item.clone();
+        if let Some(name) = item["SelectedUnique"].as_str() {
+            item["Name"] = json!(name);
+        }
+        market::query_with_options(&item,&fs,self.exact_base,self.listing_options())
     }
     unsafe fn command(&mut self, id: i32, notice: usize) {
         if matches!(self.mode,Mode::Price)
@@ -847,6 +851,7 @@ impl App {
                     self.toggle_condition(id),
                 price_view::SELLERS => self.toggle_sellers(),
                 price_view::ITEM_PRESET => self.toggle_item_preset(),
+                price_view::PICK_UNIQUE => self.pick_unique(),
                 price_view::PIN => self.toggle_price_pin(),
                 price_view::RESET_PRICE => self.reset_price_criteria(),
                 price_view::CLOSE_RANGE => self.close_range(),
@@ -2317,6 +2322,7 @@ fn render_scene(scene: &str, scale: u32, path: &Path, visible: bool) -> Result<(
         "ee2-base",
         "oro-live",
         "oro-ready",
+        "unidentified-diamond",
         "oro-inline",
         "oro-wheel",
         "rare-compact",
@@ -2333,6 +2339,8 @@ fn render_scene(scene: &str, scale: u32, path: &Path, visible: bool) -> Result<(
         "Item Class: One Hand Swords\nRarity: Rare\nPreview Wheel Sword\nAncestral Sword\n--------\nPhysical Damage: 269-508\nFire Damage: 51-87\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.54\n--------\nItem Level: 81\n--------\n186% increased Physical Damage\nAdds 33 to 61 Physical Damage\n36% increased Attack Speed\n+28 to Strength\n+32% to Cold Resistance\n+101 to Accuracy Rating\n26% increased Critical Hit Chance\n+4 to Level of all Melee Skills"
     } else if matches!(scene, "price-long-offers" | "price-offer-scroll" | "rare-compact") {
         "Item Class: One Hand Swords\nRarity: Rare\nPreview Search Sword\nAncestral Sword\n--------\nPhysical Damage: 269-508\nFire Damage: 51-87\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.54\n--------\nItem Level: 81\n--------\n186% increased Physical Damage\nAdds 33 to 61 Physical Damage\n36% increased Attack Speed"
+    } else if scene == "unidentified-diamond" {
+        "Item Class: Jewels\nRarity: Unique\nDiamond\n--------\nUnidentified"
     } else if scene == "weapon" {
         "Item Class: Crossbows\nRarity: Rare\nExample Crossbow\nSiege Crossbow\n--------\nPhysical Damage: 335-451\nCold Damage: 35-53\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.38\n--------\nItem Level: 82\n--------\n172% increased Physical Damage\nAdds 35 to 53 Cold Damage"
     } else if scene == "unique" {
@@ -2599,6 +2607,12 @@ fn run_inner(
                             });
                         }
                         app.farm();
+                    }
+                    "unidentified-diamond" => {
+                        if let Err(error)=app.unidentified_diamond_fixture(){
+                            eprintln!("Unidentified Diamond proof: {error:#}");
+                            return false;
+                        }
                     }
                     "oro-live" | "oro-ready" | "oro-inline" | "oro-wheel" => {
                         if let Err(error)=app.oro_fixture(scene!="oro-ready"){

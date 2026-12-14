@@ -111,7 +111,7 @@ pub fn market_bounds(
     if !similar || matches!(id, "map_filters.map_tier" | "misc_filters.gem_level") {
         return bounds(id, Some(value), false);
     }
-    if id.starts_with("req_filters.") {
+    if id.starts_with("req_filters.") || matches!(id.split_once('.').map(|x| x.1), Some("stat_2905515354" | "stat_3694078435")) {
         return (String::new(), value.to_string());
     }
     if matches!(
@@ -145,6 +145,14 @@ mod tests {
     use serde_json::json;
     #[test]
     fn exact_broad_negative_and_discrete_are_distinct() {
+        assert_eq!(
+            market_bounds("explicit.stat_2905515354", Some(2.), true, false, true, (Some(0.),Some(20.))),
+            ("".into(), "2".into())
+        );
+        assert_eq!(
+            market_bounds("explicit.stat_2905515354", Some(2.), false, false, true, (None,None)),
+            ("2".into(), "2".into())
+        );
         assert_eq!(
             bounds("explicit.stat_2", Some(17.), false),
             ("17".into(), "17".into())

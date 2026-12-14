@@ -29,6 +29,7 @@ pub(super) const CORRUPTION: i32 = 285;
 pub(super) const IDENTIFICATION: i32 = 286;
 pub(super) const MIRRORING: i32 = 287;
 
+pub(super) const PICK_UNIQUE: i32 = 288;
 const CONDITIONS: [(i32, &str, &str); 3] = [
     (CORRUPTION, "misc_filters.corrupted:", "Corruption"),
     (IDENTIFICATION, "misc_filters.identified:", "Identification"),
@@ -148,7 +149,7 @@ impl App {
         self.preset_drafts = [None, None];
         self.exact_base = !self.can_relax_base();
         // Exact identity and stat-roll tolerance are separate controls.
-        self.broad = self.item["Unique"] != true;
+        self.broad = true;
         self.clear_offers();
         self.filters = self.default_price_filters();
         self.sort_price_mods();
@@ -184,6 +185,10 @@ impl App {
         // Parent paints this line using the shared editorial type scale.
         ShowWindow(self.c.inspector_note, SW_HIDE);
         ShowWindow(self.c.inspector_base, SW_HIDE);
+        if !self.unique_candidates().is_empty() {
+            let pick = self.btn("Choose unique >", PICK_UNIQUE, 242, 111, 179);
+            self.place(pick, 242, 111, 179, 24);
+        }
         self.c.selected_count = self.control("STATIC", "", 0, 2, 261, 148, 117, 17);
         self.c.fold = self.btn("Matched mods", FOLD, 19, 146, 123);
         self.place(self.c.fold, 19, 144, 119, 21);
@@ -462,6 +467,47 @@ impl App {
         self.fill_tooltip();
     }
 
+    fn unique_candidates(&self) -> Vec<&'static str> {
+        if self.item["Unique"] != true || self.item["Unidentified"] != true || self.item["Name"].is_string() {
+            return Vec::new();
+        }
+        self.item["Base"].as_str()
+            .map(animori_market::unique_names_for_base)
+            .unwrap_or_default()
+    }
+
+    pub(super) unsafe fn pick_unique(&mut self) {
+        let choices = self.unique_candidates();
+        if choices.is_empty() {return;}
+        let menu = CreatePopupMenu();
+        if menu.is_null() {return;}
+        AppendMenuW(menu, MF_STRING, 1, w("Any unidentified unique").as_ptr());
+        for (i, name) in choices.iter().enumerate() {
+            AppendMenuW(menu, MF_STRING, i+2, w(name).as_ptr());
+        }
+        let button = GetDlgItem(self.root, PICK_UNIQUE);
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(button, &mut r);
+        let selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom, 0, self.root, null()) as usize;
+        DestroyMenu(menu);
+        if selected == 0 {return;}
+        let name = selected.checked_sub(2).and_then(|i| choices.get(i)).copied();
+        self.set_unique_target(name);
+    }
+
+    unsafe fn set_unique_target(&mut self, name: Option<&str>) {
+        let button = GetDlgItem(self.root, PICK_UNIQUE);
+        self.item["SelectedUnique"] = json!(name);
+        show(button, name.unwrap_or("Any unidentified unique >"));
+        for f in &mut self.filters {
+            if f.id == "misc_filters.identified:false" {
+                f.enabled = name.is_none();
+            }
+        }
+        self.update_filter_count();
+        self.invalidate();
+    }
+
     fn can_relax_base(&self) -> bool {
         self.item["Rare"] == true
             && self.item["Unique"] != true
@@ -517,6 +563,8 @@ impl App {
                             }))
                 } else {
                     m["Auto"] == true
+                        && !(self.item["Unique"] == true && id.starts_with("misc_filters.corrupted:"))
+                        && !(self.item["SelectedUnique"].is_string() && id == "misc_filters.identified:false")
                 };
                 Some(Filter {
                     id: id.into(),
@@ -566,7 +614,7 @@ impl App {
     pub(super) unsafe fn reset_price_criteria(&mut self) {
         self.range_edit = None;
         self.preset_drafts = [None, None];
-        self.broad = self.item["Unique"] != true;
+        self.broad = true;
         self.filters = self.default_price_filters();
         self.refresh_price_mod_order();
         self.paint_match_mode();
@@ -610,7 +658,7 @@ impl App {
         } else if l.mod_height > 0 {
             self.set_mod_top(previous_top);
         }
-        ShowWindow(list, if self.folded_mods { SW_HIDE } else { SW_SHOWNA });
+        ShowWindow(list, if self.folded_mods || height == 0 { SW_HIDE } else { SW_SHOWNA });
         let top = self.flap_top();
         for (h, x, y, wide, tall) in [
             (self.c.range_caption, 31, 17, 278, 21),
@@ -956,7 +1004,7 @@ impl App {
         ] {
             ensure!(
                 inside(h),
-                "A Price Check child control left the compact window"
+                "A Price Check child {} left compact window: {:?} vs {:?}", GetDlgCtrlID(h),crate::window_surface::root_rect(h).map(|r|(r.left,r.top,r.right,r.bottom)),(root.left,root.top,root.right,root.bottom)
             );
         }
         let mut list: RECT = std::mem::zeroed();
@@ -1248,7 +1296,7 @@ impl App {
         if !edit_only {
             f.enabled = !f.enabled;
         }
-        let enable_editor = numeric && (f.enabled || edit_only);
+        let enable_editor = numeric && edit_only;
         let old = self.range_edit;
         self.range_edit = enable_editor.then_some(index);
         if let Some(index) = self.range_edit
@@ -1763,6 +1811,21 @@ unsafe extern "system" fn offer_click(
 pub(super) const ORO_SAMPLE: &str = "Item Class: Two Hand Swords\nRarity: Unique\nDemo Carver\nTwilight Longsword\n--------\nFire Damage: 259-357\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.46\n--------\nRequires Level: 54\nRune Sockets: 1\nItem Level: 79\n--------\nGrants Skill: Level 18 Flame Step\nBejewelled\n--------\nNo Physical Damage\nAdds 259 to 357 Fire Damage\n17% increased Attack Speed\nHits with this Weapon always Ignite targets that are on Full Life\nGain 12% of Damage as Extra Fire Damage per Flame Stack\nGain 1 Frenzy Charge every 1 second while at maximum Flame Stack\nNot enhanced\nModifiable";
 
 impl App {
+    pub(super) unsafe fn unidentified_diamond_fixture(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.unique_candidates().len() >= 8);
+        let q = self.current_query().map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(q["query"]["filters"]["misc_filters"]["filters"]["identified"]["option"]=="false");
+        anyhow::ensure!(q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"]=="unique");
+        self.set_unique_target(Some("Megalomaniac"));
+        let q = self.current_query().map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(q["query"]["name"]=="Megalomaniac");
+        anyhow::ensure!(q["query"]["type"]=="Diamond");
+        anyhow::ensure!(q["query"]["filters"]["misc_filters"]["filters"]["identified"].is_null());
+        self.set_unique_target(None);
+        anyhow::ensure!(self.current_query().map_err(anyhow::Error::msg)?["query"]["name"].is_null());
+        Ok(())
+    }
+
     pub(super) unsafe fn oro_fixture(&mut self, opened: bool) -> anyhow::Result<()> {
         anyhow::ensure!(self.fixture, "Fixture mode only");
         let visible_mod = |text: &str| {
@@ -1807,7 +1870,7 @@ impl App {
             false,
         );
         anyhow::ensure!(
-            self.filters[fi].enabled && self.filters[ai].enabled && self.range_edit == Some(ai)
+            self.filters[fi].enabled && self.filters[ai].enabled && self.range_edit.is_none()
         );
         self.verify_compact_geometry()?;
         self.command(PRESET_EXACT, 0);
@@ -1832,6 +1895,7 @@ impl App {
             b["min"].as_f64() == Some(277.2) && b["max"].is_null(),
             "Broad bounds: {b}"
         );
+        self.toggle_tooltip(asp, true);
         // Editing only the chosen row must leave the previous checked affix intact.
         show(self.c.range_min, "15.9");
         show(self.c.range_max, "18");
