@@ -294,7 +294,15 @@ impl App {
                 String::from("RITUAL"),
                 s.found
                     .iter()
-                    .map(|n| make(n.clone(), None))
+                                        .map(|n| {
+                        let mut row = make(n.clone(), None);
+                        if let Some((q, true)) = book.ritual_quote(n, now) {
+                            row.name = format!("{n} (base estimate)");
+                            row.price = Some(q.value);
+                            row.stale = (!q.fresh).then_some(q.age_minutes);
+                        }
+                        row
+                    })
                     .collect::<Vec<_>>(),
                 if s.placement.is_some() {
                     "Ritual · unit prices, no Tribute estimate."
@@ -308,7 +316,7 @@ impl App {
                 format!("{} STASH", s.tab.to_ascii_uppercase()),
                 s.names
                     .iter()
-                    .map(|n| make(n.clone(), None))
+                                        .map(|n| make(n.clone(), None))
                     .collect::<Vec<_>>(),
                 "Stash · unit prices; no inferred stack size.",
             ),

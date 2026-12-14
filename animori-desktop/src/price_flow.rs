@@ -19,7 +19,7 @@ pub const MANUAL: &[&str] = &[
 ];
 pub fn demand(s: &Read) -> &'static [&'static str] {
     match s {
-        Read::Ritual(_) => &["Ritual", "Currency", "Fragments"],
+        Read::Ritual(_) => &["Ritual", "Currency", "Fragments", "UniqueArmours", "UniqueAccessories", "UniqueWeapons", "UniqueJewels", "UniqueCharms", "UniqueFlasks", "UniqueSanctumRelics", "UniqueTablets"],
         Read::Text(_) => &["Expedition", "Verisium", "Currency"],
         Read::Stash(stash) => match stash.tab.as_str() {
             "Orbs" => &["Currency", "Fragments", "Runes", "Verisium"],

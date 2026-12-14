@@ -236,6 +236,54 @@ impl Book {
         })
     }
 }
+pub const UNIQUE_FEEDS: &[&str] = &[
+    "UniqueArmours", "UniqueAccessories", "UniqueWeapons", "UniqueJewels",
+    "UniqueCharms", "UniqueFlasks", "UniqueSanctumRelics", "UniqueTablets",
+];
+const BASE_UNIQUE_PREFIX: &str = "unique-baseline:";
+impl Book {
+    pub fn ritual_quote(&self, name: &str, now: DateTime<Utc>) -> Option<(Quote<'_>, bool)> {
+        self.quote(name, now).map(|q| (q, false)).or_else(|| {
+            self.quote(&format!("{BASE_UNIQUE_PREFIX}{}", key(name)), now).map(|q| (q, true))
+        })
+    }
+    fn unique_overview(&mut self, response: &Value) -> Result<(), String> {
+        use std::collections::HashSet;
+        let core = &response["core"];
+        let scale = match core["primary"].as_str() {
+            Some("chaos") => 1.0,
+            Some(_) => core["rates"]["chaos"].as_f64().unwrap_or(0.0),
+            _ => 0.0,
+        };
+        if !scale.is_finite() || scale <= 0.0 { return Err("Unique prices have no Chaos conversion.".into()); }
+        let mut seen = HashSet::new();
+        let mut ambiguous = HashSet::new();
+        let rows = response["lines"].as_array().ok_or("Invalid unique price response shape")?;
+        for row in rows {
+            let Some((name, base)) = row["name"].as_str().zip(row["baseType"].as_str()) else { continue; };
+            let name = name.trim();
+            let base = base.trim().to_ascii_lowercase();
+            if name.is_empty() || base.is_empty() || row["corrupted"].as_bool() != Some(false)
+                || base.starts_with("runeforged ") || base.starts_with("runemastered ")
+                || base.starts_with("replica ") {
+                continue;
+            }
+            let k = format!("{BASE_UNIQUE_PREFIX}{}", key(name));
+            if !seen.insert(k.clone()) || !matches!(&row["variant"], Value::Null)
+                && !row["variant"].as_str().is_some_and(|v| v.trim().is_empty()) {
+                ambiguous.insert(k);
+                continue;
+            }
+            if let Some(v) = row["primaryValue"].as_f64().map(|v| v * scale)
+                .filter(|v| v.is_finite() && *v > 0.0 && row["listingCount"].as_u64().is_some_and(|n| n > 0)) {
+                self.index.insert(k, (name.into(), v));
+            }
+        }
+        self.index.retain(|k, _| !ambiguous.contains(k));
+        Ok(())
+    }
+}
+
 fn apply_feed(
     book: &mut Book,
     feed: &'static str,
@@ -257,10 +305,14 @@ fn apply_feed(
     } else {
         let mut incoming = Book::default();
         let data = data.ok_or("No document")?;
-        if !data["items"].is_array() || !data["lines"].is_array() {
+        if UNIQUE_FEEDS.contains(&feed) {
+            incoming.unique_overview(data)?;
+        } else {
+            if !data["items"].is_array() || !data["lines"].is_array() {
             return Err("Invalid economy response shape".into());
         }
-        incoming.exchange(data)?;
+            incoming.exchange(data)?;
+        }
         if incoming.index.is_empty() {
             return Err("No usable quotes in feed".into());
         }
@@ -348,8 +400,13 @@ pub fn refresh(league: &str, previous: &Book, feeds: &[&'static str]) -> Refresh
             if league.is_empty() || league.len() > 150 || league.trim() != league {
                 return Err(failure(None, None, "Select a valid league"));
             }
+            let endpoint = if UNIQUE_FEEDS.contains(&feed) {
+                "https://poe.ninja/poe2/api/economy/stash/current/item/overview"
+            } else {
+                "https://poe.ninja/poe2/api/economy/exchange/current/overview"
+            };
             let mut req = c
-                .get("https://poe.ninja/poe2/api/economy/exchange/current/overview")
+                .get(endpoint)
                 .query(&[("league", league), ("type", feed)]);
             if let Some(tag) = result
                 .book
@@ -540,5 +597,37 @@ mod feed_tests {
                 .fresh
         );
         assert_eq!(retry_after(Some("46"), t), 46);
+    }
+}
+
+#[cfg(test)]
+mod ritual_unique_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn only_ritual_sees_unambiguous_ordinary_baseline() {
+        let now = Utc::now();
+        let mut book = Book::default();
+        let row = |name: &str, base: &str, value: f64, variant: Value| json!({
+           "name": name, "baseType": base, "variant": variant, "primaryValue": value,
+           "listingCount": 1, "corrupted": false
+        });
+        let mut corrupted = row("Corrupted", "Bracers", 30.0, Value::Null);
+        corrupted["corrupted"] = json!(true);
+        let data = json!({"core":{"primary":"divine","rates":{"chaos":20}},"lines":[
+            row("Aurseize","Runemastered Layered Gauntlets",5.0,Value::Null),
+            row("Aurseize","Layered Gauntlets",0.15,Value::Null),
+            row("Ambiguous","Walkers",2.0,Value::Null),
+            row("Ambiguous","Greaves",40.0,Value::Null),
+            row("Variant","Diamond",40.0,json!("+1 Skills")),
+            corrupted
+        ]});
+        apply_feed(&mut book, "UniqueArmours", 200, None, Some(&data), now).unwrap();
+        let (q, baseline) = book.ritual_quote("Aurseize", now).unwrap();
+        assert!(baseline && q.value == 3.0 && q.fresh);
+        assert!(book.quote("Aurseize", now).is_none());
+        for name in ["Ambiguous","Variant","Corrupted","Nothing"] {
+            assert!(book.ritual_quote(name, now).is_none(), "{name}");
+        }
     }
 }

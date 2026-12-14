@@ -1575,7 +1575,7 @@ impl App {
         labels.retain(|label| label.caption.as_bytes().first().is_some_and(|b|
             b.is_ascii_digit() || matches!(b, b'~' | b'<')));
         let (title, basis) = match read {
-            Read::Ritual(_) => ("Ritual".to_owned(), "each"),
+            Read::Ritual(_) => ("Ritual".to_owned(), "each; ~ base"),
             Read::Stash(stash) => (format!("{} stash", stash.tab), "each"),
             Read::Text(_) => ("Expedition".to_owned(), if labels.iter().any(|l| l.caption.ends_with(" ea")) { "stack total unless marked ea" } else { "stack total" }),
         };
@@ -1639,7 +1639,13 @@ impl App {
                     Some(Label {
                         box_: c.rect,
                         caption: match c.name.as_deref() {
-                            Some(n) => caption(n, 1.0)?,
+                                                        Some(n) => {
+                                if let Some((q, true)) = eligible.ritual_quote(n, now) {
+                                    if !self.meets_price_floor(q.value) { return None; }
+                                    let value = self.book.format(q.value, &self.settings.price_unit);
+                                    if q.fresh { format!("~{value}") } else { format!("~{value} {}m", q.age_minutes) }
+                                } else { caption(n, 1.0)? }
+                            },
                             None => "?".into(),
                         },
                         outside: false,
