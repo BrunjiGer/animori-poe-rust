@@ -1,0 +1,2921 @@
+#![cfg(windows)]
+#![allow(unsafe_op_in_unsafe_fn)]
+use crate::{
+    market, price_ui,
+    store::{Ledger, OpenRun, Run, Settings, Store, checked_number},
+};
+use serde_json::{Value, json};
+#[path = "win_desk.rs"]
+mod desk;
+#[path = "win_filters.rs"]
+mod filter_panel;
+#[path = "win_price.rs"]
+mod price_view;
+#[path = "win_theme.rs"]
+mod theme;
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+    ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Threading::*},
+    UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+};
+
+use crate::tray;
+const HIDE_LABELS: u32 = WM_APP + 21;
+const HIDEOUT: u32 = WM_APP + 22;
+const DISMISS_PRICE: u32 = WM_APP + 40;
+const OFFER_PREVIEW: u32 = WM_APP + 73;
+const TRAY_RETRY: usize = 91;
+const SCAN_WATCH: usize = 92;
+const PIN_WATCH: usize = 93;
+const PRICE: u32 = WM_APP + 1;
+const SCAN: u32 = WM_APP + 2;
+const FARM: u32 = WM_APP + 3;
+const MARKET: u32 = WM_APP + 4;
+const FRAME_RESULT: u32 = WM_APP + 5;
+const PRICE_BOOK: u32 = WM_APP + 6;
+const BCHECK: i32 = 102;
+const BOPEN: i32 = 103;
+const UI_MODE: i32 = 104;
+const BSAVE: i32 = 105;
+const BADD: i32 = 106;
+const BREFRESH: i32 = 107;
+const BQUIT: i32 = 108;
+const LIST: i32 = 109;
+const BTN_MODE: i32 = 111;
+const MORE_OFFERS: i32 = 114;
+const SHOW_DETAILS: i32 = 126;
+const OFFER_DETAILS: i32 = 130;
+const PRESET_EXACT: i32 = 127;
+const PRESET_LOWER: i32 = 128;
+const PRESET_CLEAR: i32 = 129;
+const BSETTINGS: i32 = 117;
+const BMIN: i32 = 118;
+const BCLOSE: i32 = 119;
+const BADVANCED: i32 = 120;
+const BQUOTE: i32 = 121;
+const HOME_ROWS: i32 = 251;
+const FARM_ROWS: i32 = 252;
+const STATUS_TIMER: usize = 40;
+const STARTUP_TOGGLE: i32 = 115;
+const TID: usize = 23;
+const BST_CHECKED: u32 = 1;
+static MAIN: AtomicIsize = AtomicIsize::new(0);
+static KEY_PRICE: AtomicIsize = AtomicIsize::new((1 << 16) | b'E' as isize);
+static KEY_SCAN: AtomicIsize = AtomicIsize::new((1 << 16) | b'F' as isize);
+static HELD: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+static KEY_HIDEOUT: AtomicBool = AtomicBool::new(false);
+pub static PAINT_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
+
+#[derive(Clone)]
+struct Filter {
+    id: String,
+    caption: String,
+    roll: Option<f64>,
+    low: String,
+    high: String,
+    enabled: bool,
+}
+#[derive(Clone, Copy)]
+enum Mode {
+    Filters,
+    Home,
+    Settings,
+    Price,
+    Farm,
+}
+struct ScanJob {
+    ticket: usize,
+    game: HWND,
+    started: Instant,
+    bounds: crate::overlay::Frame,
+    rx: mpsc::Receiver<(crate::overlay::Frame, Result<crate::scan::Read, String>)>,
+}
+struct SameSnapshot {
+    ticket: usize,
+    game: HWND,
+    since: Instant,
+    at: chrono::DateTime<chrono::Utc>,
+    frame: crate::overlay::Frame,
+    league: String,
+    read: crate::scan::Read,
+}
+struct PriceJob {
+    req: crate::price_flow::Request,
+    rx: mpsc::Receiver<crate::prices::Refresh>,
+}
+#[derive(Default)]
+struct OfferWindow {
+    rows: Vec<market::Listing>,
+    total: usize,
+    considered: usize,
+    available: usize,
+}
+struct Pending {
+    game: HWND,
+    key: u32,
+    ticks: u16,
+    sequence: Option<u32>,
+}
+struct Controls {
+    children: Vec<HWND>,
+    heading: HWND,
+    status: HWND,
+    table: HWND,
+    a: HWND,
+    b: HWND,
+    c: HWND,
+    d: HWND,
+    exact: HWND,
+    person: HWND,
+    hideout: HWND,
+    details: HWND,
+    tooltip: HWND,
+    inspector_note: HWND,
+    inspector_base: HWND,
+    match_exact: HWND,
+    match_broad: HWND,
+    fold: HWND,
+    range_caption: HWND,
+    range_min_label: HWND,
+    range_max_label: HWND,
+    range_min: HWND,
+    range_max: HWND,
+    range_done: HWND,
+    preview_name: HWND,
+    currency: HWND,
+    purchase: HWND,
+    listed: HWND,
+    advanced_heading: HWND,
+    age_caption: HWND,
+    offer_headers: HWND,
+    no_offers: HWND,
+    estimate: HWND,
+    selected_count: HWND,
+    offer_status: HWND,
+    more: HWND,
+    offer_details: HWND,
+    startup: HWND,
+    floor: HWND,
+    floor_unit: HWND,
+    reward_name: HWND,
+    reward_qty: HWND,
+    sale_edit: HWND,
+    farm_time: HWND,
+}
+impl Default for Controls {
+    fn default() -> Self {
+        Self {
+            children: Vec::new(),
+            heading: null_mut(),
+            status: null_mut(),
+            table: null_mut(),
+            a: null_mut(),
+            b: null_mut(),
+            c: null_mut(),
+            d: null_mut(),
+            exact: null_mut(),
+            person: null_mut(),
+            hideout: null_mut(),
+            details: null_mut(),
+            tooltip: null_mut(),
+            inspector_note: null_mut(),
+            inspector_base: null_mut(),
+            match_exact: null_mut(),
+            match_broad: null_mut(),
+            fold: null_mut(),
+            range_caption: null_mut(),
+            range_min_label: null_mut(),
+            range_max_label: null_mut(),
+            range_min: null_mut(),
+            range_max: null_mut(),
+            range_done: null_mut(),
+            preview_name: null_mut(),
+            currency: null_mut(),
+            purchase: null_mut(),
+            listed: null_mut(),
+            advanced_heading: null_mut(),
+            age_caption: null_mut(),
+            offer_headers: null_mut(),
+            no_offers: null_mut(),
+            estimate: null_mut(),
+            selected_count: null_mut(),
+            offer_status: null_mut(),
+            more: null_mut(),
+            offer_details: null_mut(),
+            startup: null_mut(),
+            floor: null_mut(),
+            floor_unit: null_mut(),
+            reward_name: null_mut(),
+            reward_qty: null_mut(),
+            sale_edit: null_mut(),
+            farm_time: null_mut(),
+        }
+    }
+}
+struct App {
+    root: HWND,
+    font: HFONT,
+    dpi: f64,
+    force_dpi: Option<f64>,
+    view_size: (i32, i32),
+    folded_mods: bool,
+    all_mods: bool,
+    price_advanced: bool,
+    collapse_seller: bool,
+    range_edit: Option<usize>,
+    expanded_body: bool,
+    card: Option<crate::parsed_card::Card>,
+    tooltip: Vec<crate::tooltip_ui::Line>,
+    raw_item: String,
+    showing_raw: bool,
+    full_offer: Option<usize>,
+    sheet: desk::Sheet,
+    visible_rewards: Vec<usize>,
+    advanced: bool,
+    filter_ui: filter_panel::FiltersUi,
+    store: Store,
+    settings: Settings,
+    ledger: Ledger,
+    settings_valid: bool,
+    ledger_valid: bool,
+    mode: Mode,
+    c: Controls,
+    item: Value,
+    filters: Vec<Filter>,
+    pending: Option<Pending>,
+    scan_mouse: HHOOK,
+    return_to: HWND,
+    market: Option<mpsc::Receiver<Result<market::Results, market::MarketError>>>,
+    market_cancel: Option<Arc<AtomicBool>>,
+    cursor: Option<market::Cursor>,
+    offer_window: Option<OfferWindow>,
+    offers: Vec<market::Listing>,
+    offer_rows: Vec<price_ui::OfferRow>,
+    offer_opt_in_pending: bool,
+    price_generation: usize,
+    price_focused: bool,
+    price_presented: bool,
+    price_placement: Option<RECT>,
+    price_work_area: Option<RECT>,
+    fixture_work_area: Option<RECT>,
+    scan: Option<ScanJob>,
+    prices_update: Option<PriceJob>,
+    pricing: crate::price_flow::Flow,
+    latest_scan: Option<SameSnapshot>,
+    diag: Option<crate::diagnostics::Diagnostics>,
+    book: crate::prices::Book,
+    fixture: bool,
+    broad: bool,
+    exact_base:bool,
+    pinned_price:bool,
+    preset_drafts:[Option<(Vec<Filter>,bool)>;2],
+    listing_preference:Option<market::ListingOptions>,
+    last_selected: Option<usize>,
+    tray: tray::Tray,
+    trap_close_without_tray: bool,
+}
+fn w(s: &str) -> Vec<u16> {
+    s.replace('\0', "").encode_utf16().chain([0]).collect()
+}
+fn hwnd() -> HWND {
+    MAIN.load(Ordering::Acquire) as HWND
+}
+unsafe fn window_text(h: HWND) -> String {
+    let n = GetWindowTextLengthW(h).max(0);
+    let mut v = vec![0; (n + 1) as usize];
+    let r = GetWindowTextW(h, v.as_mut_ptr(), n + 1).max(0) as usize;
+    String::from_utf16_lossy(&v[..r])
+}
+unsafe fn show(h: HWND, s: &str) {
+    SetWindowTextW(h, w(s).as_ptr());
+}
+
+unsafe fn game_window() -> HWND {
+    let h = GetForegroundWindow();
+    if checked_game_window(h) { h } else { null_mut() }
+}
+unsafe fn checked_game_window(h: HWND) -> bool {
+    if h.is_null() || IsWindow(h) == 0 || IsIconic(h) != 0 || !window_text(h).starts_with("Path of Exile 2") {
+        return false;
+    }
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, &mut pid);
+    let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if proc.is_null() {
+        return false;
+    }
+    let mut image = [0; 1024];
+    let mut n = image.len() as u32;
+    let ok = QueryFullProcessImageNameW(proc, 0, image.as_mut_ptr(), &mut n);
+    CloseHandle(proc);
+    let p = String::from_utf16_lossy(&image[..(n as usize).min(image.len())]);
+    ok != 0 && Path::new(&p).file_name().is_some_and(|n| {
+        n.to_string_lossy().to_lowercase().starts_with("pathofexile")
+    })
+}
+fn parse_key(key: &str) -> Option<isize> {
+    let mut modifiers = 0;
+    let mut vk = None;
+    for part in key.trim().split('+').map(str::trim) {
+        match part.to_ascii_uppercase().as_str() {
+            "ALT" => modifiers |= 1,
+            "CTRL" | "CONTROL" => modifiers |= 2,
+            "SHIFT" => modifiers |= 4,
+            x if x.len() == 1 && x.as_bytes()[0].is_ascii_alphanumeric() => {
+                vk = Some(x.as_bytes()[0] as isize)
+            }
+            x if x.starts_with('F') => {
+                let n = x[1..].parse::<isize>().ok()?;
+                if !(1..=12).contains(&n) {
+                    return None;
+                }
+                vk = Some(VK_F1 as isize + n - 1);
+            }
+            _ => return None,
+        }
+    }
+    let v = vk?;
+    (modifiers != 0).then_some((modifiers << 16) | v)
+}
+unsafe fn down(key: u16) -> bool {
+    GetAsyncKeyState(key as i32) < 0
+}
+unsafe extern "system" fn hook(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let e = &*(data as *const KBDLLHOOKSTRUCT);
+        if e.flags & LLKHF_INJECTED == 0 {
+            let vk = e.vkCode as isize;
+            if msg == WM_KEYUP as usize || msg == WM_SYSKEYUP as usize {
+                if let Some(key) = HELD.get(vk as usize) {
+                    key.store(false, Ordering::Relaxed);
+                }
+            }
+            if msg == WM_KEYDOWN as usize || msg == WM_SYSKEYDOWN as usize {
+                let repeated = HELD
+                    .get(vk as usize)
+                    .is_some_and(|key| key.swap(true, Ordering::Relaxed));
+                let flags = down(VK_MENU) as isize
+                    | ((down(VK_CONTROL) as isize) << 1)
+                    | ((down(VK_SHIFT) as isize) << 2);
+                let id = (flags << 16) | vk;
+                let cmd = if id == KEY_PRICE.load(Ordering::Relaxed) {
+                    PRICE
+                } else if id == KEY_SCAN.load(Ordering::Relaxed) {
+                    SCAN
+                } else if id == ((3 << 16) | b'P' as isize) {
+                    FARM
+                } else if flags == 0
+                    && vk == VK_F5 as isize
+                    && KEY_HIDEOUT.load(Ordering::Relaxed)
+                    && crate::hideout::idle_modifiers(|k| down(k))
+                {
+                    HIDEOUT
+                } else {
+                    0
+                };
+                if cmd != 0 && !(down(VK_RMENU) && down(VK_LCONTROL)) {
+                    let game = game_window();
+                    if !game.is_null() {
+                        if !repeated {
+                            PostMessageW(hwnd(), cmd, vk as usize, game as isize);
+                        }
+                        return 1;
+                    }
+                }
+                if !repeated && crate::scan_events::key(vk as u16, flags) {
+                    dismiss_scan_input();
+                }
+                if vk == VK_ESCAPE as isize && GetForegroundWindow() == hwnd() {
+                    PostMessageW(hwnd(), price_view::PRICE_ESCAPE, 0, 0);
+                    return 1;
+                }
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), code, msg, data)
+}
+unsafe fn dismiss_scan_input() {
+    if let Some(ticket) = crate::scan_events::dismiss(GetForegroundWindow()) {
+        PostMessageW(hwnd(), HIDE_LABELS, ticket, 0);
+    }
+}
+unsafe extern "system" fn mouse_observer(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
+    if code >= 0 && data != 0 && crate::scan_events::click(msg as u32)
+        && (*(data as *const MSLLHOOKSTRUCT)).flags & LLMHF_INJECTED == 0
+    {
+        dismiss_scan_input();
+    }
+    CallNextHookEx(null_mut(), code, msg, data)
+}
+
+unsafe fn copy_key() -> bool {
+    let make = |key, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let input = [
+        make(VK_CONTROL, 0),
+        make(b'C' as u16, 0),
+        make(b'C' as u16, KEYEVENTF_KEYUP),
+        make(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
+    SendInput(
+        input.len() as u32,
+        input.as_ptr(),
+        std::mem::size_of::<INPUT>() as i32,
+    ) == input.len() as u32
+}
+unsafe fn clipboard(h: HWND) -> Option<String> {
+    // One attempt per manually requested action; borrowed memory is not retained.
+    if OpenClipboard(h) == 0 {
+        return None;
+    }
+    let result = (|| {
+        let data = GetClipboardData(13); // CF_UNICODETEXT
+        if data.is_null() {
+            return None;
+        }
+        let length = (GlobalSize(data) / 2).min(32_768);
+        let ptr = GlobalLock(data) as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        let result = std::slice::from_raw_parts(ptr, length);
+        let end = result.iter().position(|&c| c == 0).unwrap_or(result.len());
+        let text = String::from_utf16_lossy(&result[..end]);
+        GlobalUnlock(data);
+        Some(text)
+    })();
+    CloseClipboard();
+    result
+}
+impl App {
+    unsafe fn control(
+        &mut self,
+        class: &str,
+        text: &str,
+        id: i32,
+        style: u32,
+        x: i32,
+        y: i32,
+        wide: i32,
+        tall: i32,
+    ) -> HWND {
+        let h = CreateWindowExW(
+            0,
+            w(class).as_ptr(),
+            w(text).as_ptr(),
+            WS_VISIBLE | WS_CHILD | style,
+            self.sp(x),
+            self.sp(y),
+            self.sp(wide),
+            self.sp(tall),
+            self.root,
+            id as HMENU,
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if !h.is_null() {
+            self.publish_style();
+            SendMessageW(h, WM_SETFONT, self.font as WPARAM, 0);
+            theme::instrument(h, class, style);
+            self.c.children.push(h);
+        }
+        h
+    }
+    unsafe fn label(&mut self, text: &str, x: i32, y: i32, wide: i32, tall: i32) -> HWND {
+        self.control("STATIC", text, 0, 0, x, y, wide, tall)
+    }
+    unsafe fn btn(&mut self, text: &str, id: i32, x: i32, y: i32, v: i32) -> HWND {
+        let style = WS_TABSTOP | BS_OWNERDRAW as u32;
+        self.control("BUTTON", text, id, style, x, y, v, 32)
+    }
+    unsafe fn edit(&mut self, text: &str, x: i32, y: i32, v: i32) -> HWND {
+        self.control(
+            "EDIT",
+            text,
+            0,
+            WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+            x,
+            y,
+            v,
+            23,
+        )
+    }
+    unsafe fn status(&self, s: &str) {
+        show(self.c.status, s);
+    }
+    unsafe fn table_add(&self, text: &str) {
+        SendMessageW(self.c.table, LB_ADDSTRING, 0, w(text).as_ptr() as LPARAM);
+    }
+    unsafe fn reset(&mut self, title: &str) {
+        self.publish_style();
+        for h in self.c.children.drain(..) {
+            DestroyWindow(h);
+        }
+        self.c = Controls::default();
+        show(self.root, title);
+        self.c.heading = self.label(title, 22, 14, 540, 27);
+        self.c.status = self.label("", 22, 427, 620, 37);
+    }
+    unsafe fn home(&mut self) {
+        self.build_home();
+    }
+    unsafe fn resize(&mut self, price: bool) -> (i32, i32) {
+        use crate::window_surface::{place, root_rect, usable};
+        let keep = price && self.price_presented && IsIconic(self.root) == 0;
+        let source = if keep || self.return_to.is_null() || IsWindow(self.return_to) == 0 {
+            self.root
+        } else {
+            self.return_to
+        };
+        let monitor = MonitorFromWindow(source, MONITOR_DEFAULTTONEAREST);
+        let mut m: MONITORINFO = std::mem::zeroed();
+        m.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut area = self.fixture_work_area.unwrap_or_else(|| {
+            if GetMonitorInfoW(monitor, &mut m) != 0 {
+                m.rcWork
+            } else {
+                RECT { left: 0, top: 0, right: 1024, bottom: 768 }
+            }
+        });
+        let desired = if price {
+            (crate::compact_price::WIDTH,crate::compact_price::HEIGHT)
+        } else if matches!(self.mode, Mode::Farm) {
+            (550, 810)
+        } else if matches!(self.mode, Mode::Filters) {
+            (1010, filter_panel::FILTER_HEIGHT)
+        } else {
+            (1010, 666)
+        };
+        let dpi = self.force_dpi.unwrap_or_else(|| {
+            if keep { self.dpi } else { GetDpiForWindow(source).max(96) as f64 / 96.0 }
+        });
+        let fit_height = desired.1;
+        let inner = usable(area);
+        // Don't selectively rescale controls halfway through editing. If a
+        // dragged window is on a smaller monitor, prefer the original safe
+        // work area while that monitor is still present.
+        if keep && ((inner.right - inner.left) < (desired.0 as f64 * dpi).round() as i32
+            || (inner.bottom - inner.top) < (fit_height as f64 * dpi).round() as i32) {
+            if let Some(prior) = self.price_work_area
+                && (self.fixture || !MonitorFromRect(&prior, MONITOR_DEFAULTTONULL).is_null())
+            {
+                area = prior;
+            }
+        }
+        let origin = keep.then(|| root_rect(self.root).map(|r| (r.left,r.top))).flatten();
+        let layout = place(area, desired, fit_height, dpi, origin);
+        self.rescale_font(layout.scale);
+        self.view_size = desired;
+        if price {
+            self.price_work_area = Some(area);
+            self.price_placement = Some(layout.rect);
+        }
+        self.publish_style();
+        let r = layout.rect;
+        SetWindowPos(self.root, null_mut(), r.left,r.top,r.right-r.left,r.bottom-r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        if price {
+            let (ww,hh)=(r.right-r.left,r.bottom-r.top);
+            let cut=self.sp(18);
+            let pts=[POINT{x:0,y:0},POINT{x:ww-cut,y:0},POINT{x:ww,y:cut},POINT{x:ww,y:hh},POINT{x:0,y:hh}];
+            let region=CreatePolygonRgn(pts.as_ptr(),pts.len() as i32,WINDING);
+            if !region.is_null() && SetWindowRgn(self.root,region,1)==0 {DeleteObject(region);}
+        } else {
+            SetWindowRgn(self.root,null_mut(),1);
+        }
+        self.view_size
+    }
+    unsafe fn enter_idle(&mut self, interactive_fixture: bool) {
+        if interactive_fixture {
+            crate::window_surface::reveal(self.root, false, None, false);
+        } else if !self.fixture && !self.tray.available {
+            // Explorer can start after the preview at login. Retry registration
+            // without showing anything; TaskbarCreated can also recover it.
+            SetTimer(self.root, TRAY_RETRY, 2000, None);
+        }
+    }
+    unsafe fn retry_tray(&mut self) {
+        self.tray.add();
+        if self.tray.available {
+            KillTimer(self.root, TRAY_RETRY);
+        } else {
+            SetTimer(self.root, TRAY_RETRY, 2000, None);
+        }
+    }
+    unsafe fn present_price_surface(&mut self, request_focus: bool) -> bool {
+        self.price_presented = crate::window_surface::reveal(self.root, true, self.price_placement, request_focus);
+        self.price_focused = self.price_presented && GetForegroundWindow() == self.root;
+        self.price_presented
+    }
+    unsafe fn dismiss_price_if_current(&mut self, generation: usize, foreground: HWND) {
+        if self.pinned_price && foreground == self.return_to && checked_game_window(self.return_to) {return;}
+        if generation == self.price_generation && matches!(self.mode, Mode::Price)
+            && self.price_focused && foreground != self.root
+            && (foreground.is_null() || GetAncestor(foreground,GA_ROOTOWNER) != self.root)
+        {
+            self.price_focused = false;
+            self.price_presented = false;
+            self.pinned_price=false;
+            KillTimer(self.root,PIN_WATCH);
+            self.clear_offers();
+            ShowWindow(self.root, SW_HIDE);
+        }
+    }
+    unsafe fn item_view(&mut self, item: Value, full: &str) {
+        self.build_price(item, full);
+    }
+    unsafe fn invalidate(&mut self) {
+        self.clear_offers();
+        self.clear_full_offer();
+        SendMessageW(self.c.table, LB_RESETCONTENT, 0, 0);
+        EnableWindow(self.c.more, 0);
+        self.set_offer_visible(false);
+        show(self.c.offer_status,"Criteria changed");
+        self.status("Criteria changed. Select Search listings to apply them.");
+    }
+    unsafe fn tray_action(&mut self, action: u32) {
+        match action {
+            tray::SHOW | tray::JOURNAL | tray::SETTINGS | tray::SOUND_PACK => {
+                self.return_to = null_mut();
+                if action == tray::JOURNAL {
+                    self.farm();
+                } else if action == tray::SOUND_PACK {
+                    self.build_filters();
+                } else if action == tray::SETTINGS {
+                    self.build_settings();
+                } else {
+                    self.home();
+                }
+                if !self.trap_close_without_tray {
+                    crate::window_surface::reveal(self.root, false, None, !self.fixture);
+                }
+            }
+            tray::EXIT => PostQuitMessage(0),
+            _ => (),
+        }
+    }
+    unsafe fn current_query(&self) -> Result<Value, String> {
+        let fs = self.local_filters()?;
+        market::query_with_options(&self.item,&fs,self.exact_base,self.listing_options())
+    }
+    unsafe fn command(&mut self, id: i32, notice: usize) {
+        if matches!(self.mode,Mode::Price)
+            && [price_view::MINIMUM,price_view::MAXIMUM].contains(&id)
+            && notice==EN_CHANGE as usize
+        {
+            if self.save_range_fields() && (self.market.is_some()||self.offer_window.is_some()) {
+                self.invalidate();
+            }
+            return;
+        }
+        if notice > 1
+            && !(matches!(self.mode, Mode::Price) && id == price_ui::OFFER_ID && notice == 2)
+        {
+            return;
+        }
+        match id {
+            filter_panel::F_NAV => {
+                self.build_filters();
+                return;
+            }
+            BMIN => {
+                PostMessageW(self.root, WM_CLOSE, 0, 0);
+                return;
+            }
+            BCLOSE => {
+                PostMessageW(self.root, WM_CLOSE, 0, 0);
+                return;
+            }
+            _ => (),
+        }
+        match self.mode {
+            Mode::Home => match id {
+                BSETTINGS => self.build_settings(),
+                BTN_MODE => self.farm(),
+                BREFRESH => self.refresh_prices(),
+                BQUIT => PostQuitMessage(0),
+                _ => (),
+            },
+            Mode::Settings => match id {
+                UI_MODE => self.home(),
+                BADVANCED => {
+                    self.advanced = !self.advanced;
+                    // Keep current draft values when revealing advanced options.
+                    let draft = [
+                        window_text(self.c.a),
+                        window_text(self.c.b),
+                        window_text(self.c.d),
+                        window_text(self.c.floor),
+                        window_text(self.c.floor_unit),
+                        window_text(self.c.exact),
+                    ];
+                    let inperson = SendMessageW(self.c.person, BM_GETCHECK, 0, 0);
+                    let hideout = SendMessageW(self.c.hideout, BM_GETCHECK, 0, 0);
+                    self.build_settings();
+                    for (h, v) in [self.c.a, self.c.b, self.c.d, self.c.floor]
+                        .into_iter()
+                        .zip(draft.iter())
+                    {
+                        show(h, v);
+                    }
+                    for (h, v) in [(self.c.floor_unit, &draft[4]), (self.c.exact, &draft[5])] {
+                        SendMessageW(h, CB_SELECTSTRING, usize::MAX, w(v).as_ptr() as isize);
+                    }
+                    SendMessageW(self.c.person, BM_SETCHECK, inperson as usize, 0);
+                    SendMessageW(self.c.hideout, BM_SETCHECK, hideout as usize, 0);
+                }
+                BSAVE => {
+                    let mut s = self.settings.clone();
+                    let price = window_text(self.c.b);
+                    let scan = window_text(self.c.d);
+                    let (Some(a), Some(b)) = (parse_key(&price), parse_key(&scan)) else {
+                        self.status("Use Alt, Ctrl or Shift with a letter, digit or function key.");
+                        return;
+                    };
+                    if a == b || a == (3 << 16 | b'P' as isize) || b == (3 << 16 | b'P' as isize) {
+                        self.status("That shortcut is already in use.");
+                        return;
+                    }
+                    let league = window_text(self.c.a).trim().to_string();
+                    if league.is_empty() || league.len() > 150 {
+                        self.status("Enter a valid league name.");
+                        return;
+                    }
+                    s.league = Some(league);
+                    let unit = window_text(self.c.exact).trim().to_ascii_lowercase();
+                    if !matches!(unit.as_str(), "chaos" | "ex") {
+                        self.status("Choose chaos or ex.");
+                        return;
+                    }
+                    s.price_unit = unit;
+                    s.item_check_key = price;
+                    s.toggle_key = scan;
+                    if !self.c.c.is_null() {
+                        s.anonymous_listings =
+                            SendMessageW(self.c.c, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                    }
+                    let Some(floor) = checked_number(&window_text(self.c.floor)) else {
+                        self.status("Enter a non-negative price floor.");
+                        return;
+                    };
+                    s.overlay_floor = floor;
+                    s.overlay_floor_unit = window_text(self.c.floor_unit);
+                    s.trade_in_person =
+                        SendMessageW(self.c.person, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                    s.hideout_shortcut =
+                        SendMessageW(self.c.hideout, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                    if self.settings_valid && self.store.write_settings(&s).is_ok() {
+                        if self.settings.league() != s.league() {
+                            self.sheet = desk::Sheet::default();
+                            self.latest_scan = None;
+                            self.pricing.cancel_demand();
+                            crate::overlay::hide();
+                        }
+                        KEY_HIDEOUT.store(s.hideout_shortcut, Ordering::Relaxed);
+                        self.settings = s;
+                        KEY_PRICE.store(a, Ordering::Release);
+                        KEY_SCAN.store(b, Ordering::Release);
+                        self.status("Settings saved.");
+                    } else {
+                        self.status("Settings could not be saved.");
+                    }
+                }
+                STARTUP_TOGGLE if !self.fixture && !self.c.startup.is_null() => {
+                    match crate::install::startup_configured()
+                        .and_then(|old| crate::install::set_startup(!old).map(|_| !old))
+                        .and_then(|want| crate::install::startup_configured().map(|now| (want, now)))
+                    {
+                        Ok((true, true)) => self.status("Startup shortcut configured. Windows Startup Apps can still disable it."),
+                        Ok((false, false)) => self.status("Startup shortcut removed."),
+                        Ok(_) => self.status("Could not verify the startup change."),
+                        Err(e) => self.status(&format!("Could not update startup: {e}")),
+                    }
+                    if let Ok(state) = crate::install::startup_configured() {
+                        SendMessageW(
+                            self.c.startup,
+                            BM_SETCHECK,
+                            if state { BST_CHECKED as usize } else { 0 },
+                            0,
+                        );
+                    }
+                }
+                BTN_MODE => self.farm(),
+                BREFRESH => self.refresh_prices(),
+                BQUIT => PostQuitMessage(0),
+                _ => (),
+            },
+            Mode::Price => match id {
+                SHOW_DETAILS => self.toggle_raw(),
+                OFFER_DETAILS => self.close_price_preview(),
+                price_view::FOLD => self.toggle_mods(),
+                price_view::ALL_MODS => self.expand_mods(),
+                price_view::MODS_UP => self.scroll_mods(-1),
+                price_view::MODS_DOWN => self.scroll_mods(1),
+                price_view::PRICE_ADVANCED => self.toggle_price_advanced(),
+                price_view::CORRUPTION | price_view::IDENTIFICATION | price_view::MIRRORING =>
+                    self.toggle_condition(id),
+                price_view::SELLERS => self.toggle_sellers(),
+                price_view::ITEM_PRESET => self.toggle_item_preset(),
+                price_view::PIN => self.toggle_price_pin(),
+                price_view::RESET_PRICE => self.reset_price_criteria(),
+                price_view::CLOSE_RANGE => self.close_range(),
+                PRESET_EXACT | PRESET_LOWER | PRESET_CLEAR => self.preset(id),
+                UI_MODE => self.home(),
+                price_view::PURCHASE | price_view::CURRENCY | price_view::LISTED
+                    if notice==CBN_SELCHANGE as usize=>{
+                        self.listing_preference=Some(self.listing_options());
+                        self.invalidate();
+                    },
+                BOPEN if self.fixture || std::env::var_os("ANIMORI_SOURCE_FIXTURES").is_some_and(|v|v=="1") =>
+                    self.status("Fixtures never open an external browser."),
+                BOPEN => match self
+                    .current_query()
+                    .and_then(|q| market::link(self.settings.league(), &q))
+                {
+                    Ok(url) => {
+                        let result = ShellExecuteW(
+                            self.root,
+                            w("open").as_ptr(),
+                            w(&url).as_ptr(),
+                            null(),
+                            null(),
+                            SW_SHOWNORMAL,
+                        );
+                        if result as isize <= 32 {
+                            self.status("Couldn't open the browser.");
+                        }
+                    }
+                    Err(e) => self.status(&e),
+                },
+                BCHECK if !self.fixture => {
+                    self.status("This source build has no direct marketplace data. Advanced opens official trade.");
+                },
+                BCHECK => {
+                    if self.price_advanced { self.toggle_price_advanced(); }
+                    self.load_offer_page(false);
+                },
+                MORE_OFFERS => self.load_offer_page(true),
+                price_ui::OFFER_ID if notice == LBN_DBLCLK as usize => self.show_selected_offer(false),
+                price_ui::OFFER_ID if notice == LBN_SELCHANGE as usize => {InvalidateRect(self.c.table,null(),0);},
+                _ => (),
+            },
+            Mode::Farm => self.farm_control(id),
+            Mode::Filters => self.filter_command(id),
+        }
+    }
+    fn clear_offers(&mut self) {
+        if let Some(token) = self.market_cancel.take() {
+            token.store(true, Ordering::Release);
+        }
+        self.market = None;
+        self.cursor = None;
+        self.offer_window = None;
+        self.offers.clear();
+        self.offer_rows.clear();
+    }
+    unsafe fn live_offer_opt_in(&mut self) {
+        use crate::diagnostics::Event;
+        self.log(Event::PriceCheck { phase: "live_offers_off", count: 0 });
+        let check = GetDlgItem(self.root, BCHECK);
+        if !self.offer_opt_in_pending {
+            self.offer_opt_in_pending = true;
+            show(check, "Allow direct offers");
+            self.status("Allow anonymous trade requests? No login. Click Allow to enable.");
+        } else {
+            let mut s = self.settings.clone();
+            s.anonymous_listings = true;
+            self.offer_opt_in_pending = false;
+            if self.settings_valid && self.store.write_settings(&s).is_ok() {
+                self.settings = s;
+                show(check, "Search listings");
+                self.status("Enabled. Search listings submits the selected filters.");
+                self.log(Event::PriceCheck { phase: "live_offers_enabled", count: 0 });
+            } else {
+                show(check, "Enable live offers…");
+                self.status("Could not save permission. Live offers remain off.");
+            }
+        }
+        InvalidateRect(check, null(), 0);
+    }
+
+    unsafe fn load_offer_page(&mut self, more: bool) {
+        use crate::diagnostics::Event;
+        if self.market.is_some() {
+            return;
+        }
+        if !self.fixture && !self.settings.anonymous_listings {
+            if !more {
+                self.live_offer_opt_in();
+            }
+            return;
+        }
+        let q = match self.current_query() {
+            Ok(q) => q,
+            Err(e) => {
+                self.log(Event::PriceCheck { phase: "query_invalid", count: 0 });
+                self.status(&e);
+                return;
+            }
+        };
+        if self.item["Rare"] == true && !self.exact_base
+            && q["query"]["stats"][0]["filters"]
+                .as_array()
+                .is_none_or(|f| f.is_empty())
+            && q["query"]["filters"]["equipment_filters"]["filters"]
+                .as_object()
+                .is_none_or(|f| f.is_empty())
+        {
+            self.log(Event::PriceCheck { phase: "no_rare_mod_selected", count: 0 });
+            self.status("Select at least one modifier for a meaningful rare item search.");
+            return;
+        }
+        let l = self.settings.league().to_owned();
+        let cursor = if more {
+            let Some(c) = self.cursor.clone() else { return };
+            if let Err(e) = c.can_resume(&l, &q, std::time::Instant::now()) {
+                self.cursor = None;
+                self.sync_page_button();
+                self.status(&e.to_string());
+                return;
+            }
+            Some(c)
+        } else {
+            self.clear_offers();
+            self.clear_full_offer();
+            SendMessageW(self.c.table, LB_RESETCONTENT, 0, 0);
+            self.set_offer_visible(false);
+            None
+        };
+        EnableWindow(self.c.more, 0);
+        if self.fixture {
+            // Fixture swaps only the response transport. The app itself still
+            // validates the selected modifiers, mode, league and original cursor.
+            match market::fixture_request(&l, &q, cursor) {
+                Ok(result) => self.add_offer_page(result),
+                Err(error) => self.status(&error.to_string()),
+            }
+            return;
+        }
+        let h = self.root as isize;
+        let (tx, rx) = mpsc::channel();
+        let token = Arc::new(AtomicBool::new(false));
+        self.market = Some(rx);
+        self.market_cancel = Some(token.clone());
+        self.log(Event::PriceCheck { phase: if more { "page_requested" } else { "search_requested" }, count: 0 });
+        self.status(if more {
+            "Loading the next offer page…"
+        } else {
+            "Loading matching offers…"
+        });
+        std::thread::spawn(move || {
+            let wanted = || !token.load(Ordering::Acquire);
+            let result = if let Some(c) = cursor {
+                market::more(c, &l, &q, wanted)
+            } else {
+                market::search_if(&l, &q, wanted)
+            };
+            if tx.send(result).is_ok() {
+                PostMessageW(h as HWND, MARKET, 0, 0);
+            }
+        });
+    }
+    unsafe fn add_offer_page(&mut self, r: market::Results) {
+        let current=self.offer_window.get_or_insert_with(OfferWindow::default);
+        current.total=r.total;
+        current.considered=r.considered;
+        current.available=r.available;
+        current.rows.extend(r.listings);
+        self.cursor=r.more;
+        self.refresh_offer_window(false);
+    }
+
+    unsafe fn refresh_offer_window(&mut self, reset:bool) {
+        let Some(open)=self.offer_window.as_ref() else{return;};
+        let (total,considered,available)=(open.total,open.considered,open.available);
+        let top=if reset{None}else{self.offer_row_at(LB_GETTOPINDEX)};
+        let chosen=if reset{Some(0)}else{self.offer_row_at(LB_GETCURSEL).map(|r|r.offer).or(Some(0))};
+        self.offers=open.rows.clone();
+        self.rebuild_offer_rows(top,chosen);
+        self.set_offer_visible(!self.offers.is_empty());
+        show(self.c.offer_status,&if self.fixture{
+            format!("{} sample offers",self.offers.len())
+        }else{
+            format!("{} shown · {considered}/{available} checked",self.offers.len())
+        });
+        self.status(&if self.fixture {"Preview data only. No market requests.".into()}
+            else if total==0 {"Official trade found no matches for this search.".into()}
+            else if self.offers.is_empty() {"Offers expired or had no price. Try the next available page.".into()}
+            else {format!("{total} matching asks from official trade. Original currencies and prices.")});
+        if self.offers.is_empty(){
+            show(self.c.no_offers,if total==0{"No matching offers."}else{"No priced offers on this page."});
+        }
+        InvalidateRect(self.c.table,null(),1);
+    }
+    unsafe fn offer_row_at(&self, request:u32)->Option<price_ui::OfferRow>{
+        self.offer_rows.get(SendMessageW(self.c.table,request,0,0) as usize).copied()
+    }
+
+    unsafe fn rebuild_offer_rows(&mut self,top:Option<price_ui::OfferRow>,selected:Option<usize>){
+        let list=self.c.table;
+        SendMessageW(list,WM_SETREDRAW,0,0);
+        SendMessageW(list,LB_RESETCONTENT,0,0);
+        self.offer_rows=price_ui::offer_rows(&self.offers);
+        for (i,row) in self.offer_rows.iter().enumerate(){
+            let item=&self.offers[row.offer];
+            let label=format!("{} {} · {}",item.price,item.currency,item.name);
+            let actual=SendMessageW(list,LB_ADDSTRING,0,w(&label).as_ptr() as LPARAM);
+            if actual!=i as isize || SendMessageW(list,LB_SETITEMHEIGHT,i,self.sp(row.height()) as isize)==LB_ERR as isize{
+                SendMessageW(list,LB_RESETCONTENT,0,0);
+                self.offer_rows.clear();
+                self.status("Could not lay out offers. Search again.");
+                break;
+            }
+        }
+        if let Some(i)=selected.filter(|&i|i<self.offer_rows.len()){SendMessageW(list,LB_SETCURSEL,i,0);}
+        if let Some(i)=top.map(|r|r.offer).filter(|&i|i<self.offer_rows.len()){SendMessageW(list,LB_SETTOPINDEX,i,0);}
+        SendMessageW(list,WM_SETREDRAW,1,0);
+        InvalidateRect(list,null(),0);
+    }
+    unsafe fn add_listing_results(&mut self) {
+        use crate::diagnostics::Event;
+        let Some(result) = self.market.as_ref().and_then(|r| r.try_recv().ok()) else {
+            return;
+        };
+        self.market = None;
+        self.market_cancel = None;
+        match result {
+            Ok(r) => {
+                self.log(Event::PriceCheck { phase: if r.total == 0 { "no_matches" } else { "listings_received" }, count: r.listings.len() });
+                self.add_offer_page(r);
+            }
+            Err(e) => {
+                self.log(Event::PriceCheck { phase: e.diagnostic(), count: 0 });
+                if matches!(
+                    &e,
+                    market::MarketError::Blocked
+                        | market::MarketError::Expired
+                        | market::MarketError::FiltersChanged
+                        | market::MarketError::TooComplex
+                ) {
+                    self.cursor = None;
+                }
+                EnableWindow(self.c.more, self.cursor.is_some() as i32);
+                self.status(&e.to_string());
+                if self.offers.is_empty(){
+                    show(self.c.no_offers,if matches!(e,market::MarketError::Blocked) {
+                        "Official trade refused direct listings."
+                    } else if matches!(e,market::MarketError::TooComplex) {
+                        "Search too complex. Deselect a criterion and try again."
+                    } else {
+                        "No results loaded. See the status below."
+                    });
+                }
+            }
+        }
+    }
+
+    unsafe fn farm(&mut self) {
+        self.build_farm();
+    }
+    unsafe fn farm_control(&mut self, id: i32) {
+        if id == UI_MODE {
+            self.home();
+            return;
+        }
+        if id == BQUOTE {
+            self.farm_quote();
+            return;
+        }
+        if !self.ledger_valid {
+            return;
+        }
+        let mut ledger = self.ledger.clone();
+        match id {
+            BSAVE => {
+                let Some(cost) = checked_number(&window_text(self.c.b)) else {
+                    self.status("Enter a non-negative entry cost.");
+                    return;
+                };
+                match ledger.active.take() {
+                    None => {
+                        let mechanic = window_text(self.c.a).trim().to_owned();
+                        if mechanic.is_empty() || mechanic.len() > 100 {
+                            self.status("Name the mechanic.");
+                            return;
+                        }
+                        ledger.active = Some(OpenRun {
+                            league: self.settings.league().into(),
+                            mechanic,
+                            cost,
+                            start: chrono::Utc::now(),
+                        });
+                    }
+                    Some(mut entry) => {
+                        let Some(loot) = checked_number(&window_text(self.c.c)) else {
+                            self.status("Enter the value of loot taken, or zero if you took none.");
+                            return;
+                        };
+                        let a = window_text(self.c.d);
+                        let sold = checked_number(&a);
+                        if sold.is_none() && !a.trim().is_empty() {
+                            self.status("Enter a valid sale total or leave it blank.");
+                            return;
+                        }
+                        entry.cost = cost;
+                        ledger.runs.push(Run {
+                            entry,
+                            loot,
+                            sold,
+                            end: chrono::Utc::now(),
+                        });
+                    }
+                }
+            }
+            FARM_ROWS => {
+                let i = SendMessageW(self.c.table, LB_GETCURSEL, 0, 0);
+                self.last_selected = if i >= 0 {
+                    ledger.runs.len().checked_sub(i as usize + 1)
+                } else {
+                    None
+                };
+                if let Some(r) = self.last_selected.and_then(|j| ledger.runs.get(j)) {
+                    show(
+                        self.c.sale_edit,
+                        &r.sold.map(|x| x.to_string()).unwrap_or_default(),
+                    );
+                }
+                return;
+            }
+            BADD => {
+                let Some(r) = self.last_selected.and_then(|i| ledger.runs.get_mut(i)) else {
+                    self.status("Select a completed run.");
+                    return;
+                };
+                let a = window_text(self.c.sale_edit);
+                let sold = checked_number(&a);
+                if sold.is_none() && !a.trim().is_empty() {
+                    self.status("Enter a valid sale total or leave it blank.");
+                    return;
+                }
+                r.sold = sold;
+            }
+            _ => return,
+        }
+        if self.store.write_ledger(&ledger).is_ok() {
+            self.ledger = ledger;
+            self.last_selected = None;
+            self.farm();
+        } else {
+            self.status("Save failed. The old journal was not changed.");
+        }
+    }
+
+    fn log(&self, event: crate::diagnostics::Event) {
+        if let Some(d) = &self.diag {
+            d.log(event);
+        }
+    }
+    unsafe fn price_status(&self, caption: &str) {
+        if matches!(self.mode, Mode::Home | Mode::Settings) {
+            self.status(caption);
+        }
+    }
+    unsafe fn refresh_prices(&mut self) {
+        self.request_prices(crate::price_flow::MANUAL, true);
+    }
+    unsafe fn request_prices(&mut self, feeds: &[&'static str], manual: bool) {
+        use crate::{
+            diagnostics::Event,
+            price_flow::{Decision, Request},
+        };
+        if self.fixture {
+            if manual {
+                self.price_status("Network is disabled in the sample view.");
+            }
+            return;
+        }
+        let league = self.settings.league().to_owned();
+        let missing = self.book.missing(&league, feeds, chrono::Utc::now());
+        if missing.is_empty() {
+            if manual {
+                self.price_status("poe.ninja price cache is current for the supported feeds.");
+            }
+            return;
+        }
+        let rq = Request {
+            league,
+            feeds: missing,
+            manual,
+        };
+        match self.pricing.request(&rq, Instant::now()) {
+            Decision::Queued => {
+                if manual {
+                    self.price_status(
+                        "Prices are already loading. Requested feeds will be checked next.",
+                    );
+                }
+                return;
+            }
+            Decision::Backoff(s) => {
+                if manual {
+                    self.price_status(&s);
+                }
+                return;
+            }
+            Decision::Start => (),
+        }
+        let previous = self.book.clone();
+        let args = rq.clone();
+        let root = self.root as isize;
+        let (tx, rx) = mpsc::channel();
+        self.log(Event::Pricing {
+            phase: "loading",
+            selected: args.feeds.len(),
+            updated: 0,
+            retained: 0,
+            quotes: previous.index.len(),
+        });
+        self.prices_update = Some(PriceJob { req: rq, rx });
+        self.price_status("Checking poe.ninja prices…");
+        std::thread::spawn(move || {
+            let refreshed = crate::prices::refresh(&args.league, &previous, &args.feeds);
+            if tx.send(refreshed).is_ok() {
+                unsafe {
+                    PostMessageW(root as HWND, PRICE_BOOK, 0, 0);
+                }
+            }
+        });
+    }
+    unsafe fn receive_book(&mut self) {
+        use crate::diagnostics::Event;
+        let Some(result) = self
+            .prices_update
+            .as_ref()
+            .and_then(|job| job.rx.try_recv().ok())
+        else {
+            return;
+        };
+        let Some(job) = self.prices_update.take() else {
+            return;
+        };
+        let same = job.req.league == self.settings.league();
+        for e in &result.failures {
+            self.log(Event::PricingFault {
+                feed: e.feed,
+                status: e.status,
+            });
+        }
+        let fault = result
+            .failures
+            .iter()
+            .find(|f| f.status == Some(429))
+            .or_else(|| {
+                result
+                    .failures
+                    .iter()
+                    .find(|f| matches!(f.status, Some(401 | 403)))
+            })
+            .or_else(|| result.failures.first());
+        let backoff = fault.map(|e| match e.status {
+            Some(429) => (
+                Duration::from_secs(e.retry_after.unwrap_or(120).clamp(5, 86_400)),
+                "poe.ninja rate-limited the request. Cached prices kept.".to_owned(),
+            ),
+            Some(401 | 403) => (
+                Duration::from_secs(1800),
+                format!(
+                    "poe.ninja declined access ({0}). No sign-in or bypass attempted.",
+                    e.status.unwrap_or_default()
+                ),
+            ),
+            Some(200 | 304) => (
+                Duration::from_secs(120),
+                format!(
+                    "poe.ninja {}: {}. Cached estimates kept.",
+                    e.feed, e.message
+                ),
+            ),
+            Some(code) => (
+                Duration::from_secs(120),
+                format!("poe.ninja {0} (HTTP {code}). Cached prices kept.", e.feed),
+            ),
+            None => (
+                Duration::from_secs(120),
+                format!(
+                    "poe.ninja {}: {}. Cached estimates kept.",
+                    e.feed, e.message
+                ),
+            ),
+        });
+        let queued = self.pricing.complete(backoff.clone(), Instant::now());
+        if same {
+            let mut saved = true;
+            if result.updated > 0
+                && result.book.league == job.req.league
+                && !result.book.index.is_empty()
+            {
+                saved = self.store.write_book(&result.book).is_ok();
+                self.book = result.book;
+            }
+            self.log(Event::Pricing {
+                phase: if fault.is_some() {
+                    "partial_or_unavailable"
+                } else {
+                    "ready"
+                },
+                selected: job.req.feeds.len(),
+                updated: result.updated,
+                retained: result.retained,
+                quotes: self.book.index.len(),
+            });
+            let report = if let Some((_, status)) = &backoff {
+                status.clone()
+            } else {
+                format!(
+                    "poe.ninja · {} cached prices.{}",
+                    self.book.index.len(),
+                    if saved {
+                        ""
+                    } else {
+                        " Could not save cache to disk."
+                    }
+                )
+            };
+            if let Some(scene) = self.latest_scan.take() {
+                if scene.league == job.req.league {
+                    self.remember_scan_read(&scene.read, scene.at);
+                    let (labels, header) = self.scan_display(&scene.read);
+                    let count = labels.len();
+                    let updated = crate::scan_events::current(scene.game, scene.ticket)
+                        && scene.since.elapsed() < Duration::from_secs(6)
+                        && GetForegroundWindow() == scene.game
+                        && crate::overlay::refresh(scene.game, scene.frame, labels, header);
+                    self.log(Event::Reprice {
+                        rows: count,
+                        overlay: updated,
+                    });
+                }
+                self.latest_scan = Some(scene);
+            }
+            self.price_status(&report);
+        }
+        if let Some(need) = queued.filter(|q| q.league == self.settings.league()) {
+            self.request_prices(&need.feeds, need.manual);
+        }
+    }
+    unsafe fn release_scan_mouse(&mut self) {
+        if !self.scan_mouse.is_null() {
+            let _ = UnhookWindowsHookEx(self.scan_mouse);
+            self.scan_mouse = null_mut();
+        }
+    }
+    unsafe fn dismiss_labels_now(&mut self) {
+        KillTimer(self.root, SCAN_WATCH);
+        if let Some(s) = &self.latest_scan {
+            crate::scan_events::retire(s.game,s.ticket);
+        }
+        if let Some(s) = &self.scan {
+            crate::scan_events::retire(s.game,s.ticket);
+        }
+        self.release_scan_mouse();
+        crate::overlay::hide();
+    }
+    unsafe fn watch_scan(&mut self) {
+        let alive = if let Some(s) = &self.scan {
+            GetForegroundWindow() == s.game && crate::scan_events::current(s.game, s.ticket)
+                && s.started.elapsed() < Duration::from_secs(6)
+                && crate::overlay::matches_window_frame(s.game, s.bounds)
+        } else {
+            self.latest_scan.as_ref().is_some_and(|s| crate::scan_events::current(s.game, s.ticket)
+                && crate::overlay::is_live(s.game,s.frame))
+        };
+        if !alive { self.dismiss_labels_now(); }
+    }
+    unsafe fn scan_input_dismissal(&mut self, ticket: usize) {
+        if self.scan.as_ref().is_some_and(|s| s.ticket == ticket)
+            || self.latest_scan.as_ref().is_some_and(|s| s.ticket == ticket)
+        {
+            self.dismiss_labels_now();
+            self.log(crate::diagnostics::Event::Scan { phase:"overlay_dismissed_by_input", count: 0 });
+        }
+    }
+    unsafe fn manual_scan(&mut self) {
+        use crate::diagnostics::Event;
+        self.log(Event::Scan {
+            phase: "hotkey_received",
+            count: 0,
+        });
+        if self.scan.is_some() {
+            self.log(Event::Scan {
+                phase: "already_reading",
+                count: 0,
+            });
+            return;
+        }
+        let game = game_window();
+        if game.is_null() {
+            self.log(Event::Scan {
+                phase: "game_not_foreground",
+                count: 0,
+            });
+            return;
+        }
+        self.return_to = game;
+        self.dismiss_labels_now();
+        self.latest_scan = None;
+        let ticket = crate::scan_events::begin(game);
+        self.scan_mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_observer), GetModuleHandleW(null()), 0);
+        let started = Instant::now();
+        match crate::scan::once(game) {
+            Ok((bounds, frame)) => {
+                self.log(Event::Scan {
+                    phase: "one_frame_captured",
+                    count: 1,
+                });
+                let root = self.root as isize;
+                let (tx, rx) = mpsc::channel();
+                self.scan = Some(ScanJob { ticket, game, started, bounds, rx });
+                if SetTimer(self.root, SCAN_WATCH, 150, None) == 0 {
+                    crate::scan_events::retire(game, ticket);
+                    self.release_scan_mouse();
+                }
+                std::thread::spawn(move || {
+                    let _ = tx.send((bounds, crate::scan::read(frame)));
+                    unsafe {
+                        PostMessageW(root as HWND, FRAME_RESULT, 0, 0);
+                    }
+                });
+            }
+            Err(e) => {
+                crate::scan_events::retire(game, ticket);
+                self.release_scan_mouse();
+                self.log(Event::Scan {
+                    phase: "capture_failed",
+                    count: 0,
+                });
+                self.remember_scan(&Err(e));
+            }
+        }
+    }
+    unsafe fn receive_scan(&mut self) {
+        use crate::{diagnostics::Event, price_flow};
+        let Some((frame, result)) = self.scan.as_ref().and_then(|j| j.rx.try_recv().ok()) else {
+            return;
+        };
+        let Some(job) = self.scan.take() else {
+            return;
+        };
+        let read = match result {
+            Ok(read) => read,
+            Err(e) => {
+                self.log(Event::Scan {
+                    phase: "not_recognized",
+                    count: 0,
+                });
+                self.remember_scan(&Err(e));
+                crate::scan_events::retire(job.game, job.ticket);
+                self.release_scan_mouse();
+                KillTimer(self.root, SCAN_WATCH);
+                self.log(Event::ScanShown { phase: "unknown_panel", quotes: 0, presented: false });
+                return;
+            }
+        };
+        let count = price_flow::read_count(&read);
+        self.log(Event::Scan {
+            phase: price_flow::read_kind(&read),
+            count,
+        });
+        let feeds = price_flow::demand(&read);
+        if count > 0 {
+            self.request_prices(feeds, false);
+        }
+        let at = chrono::Utc::now()
+            - chrono::Duration::from_std(job.started.elapsed()).unwrap_or_default();
+        self.remember_scan_read(&read, at);
+        let (labels, header) = self.scan_display(&read);
+        let priced = labels.len();
+        let mut shown = crate::scan_events::current(job.game, job.ticket)
+            && !self.scan_mouse.is_null()
+            && job.started.elapsed() < Duration::from_secs(6)
+            && !matches!(&read, crate::scan::Read::Ritual(r) if r.placement.is_none())
+            && crate::overlay::present_scene(job.game, frame, labels, Some(header), true).is_ok();
+        if !shown {
+            crate::scan_events::retire(job.game, job.ticket);
+            self.release_scan_mouse();
+            KillTimer(self.root, SCAN_WATCH);
+        } else {
+            // Root owns this watchdog, independently of the transparent popup's
+            // own timer. An input or geometry change ends the generation sooner.
+            if SetTimer(self.root, SCAN_WATCH, 150, None) == 0 {
+                crate::scan_events::retire(job.game, job.ticket);
+                self.release_scan_mouse();
+                crate::overlay::hide();
+                shown = false;
+            }
+        }
+        self.log(Event::ScanShown { phase: price_flow::read_kind(&read), quotes: priced, presented: shown });
+        self.latest_scan = Some(SameSnapshot {
+            ticket: job.ticket,
+            game: job.game,
+            since: job.started,
+            at,
+            frame,
+            league: self.settings.league().into(),
+            read,
+        });
+    }
+
+    fn scan_display(&self, read: &crate::scan::Read) -> (Vec<crate::overlay::Label>, crate::overlay::Header) {
+        use crate::scan::Read;
+        let mut labels = self.labels_for(read);
+        let at = if let Read::Ritual(ritual) = read {
+            ritual.placement.map(|r| (r.x, r.y)).unwrap_or((0, 0))
+        } else {
+            labels.iter().min_by_key(|l| (l.box_.y, l.box_.x))
+                .map(|l| (l.box_.x, l.box_.y)).unwrap_or((18, 105))
+        };
+        // Unknown values are not zero, and don't need a placeholder over every slot.
+        labels.retain(|label| label.caption.as_bytes().first().is_some_and(|b|
+            b.is_ascii_digit() || matches!(b, b'~' | b'<')));
+        let (title, basis) = match read {
+            Read::Ritual(_) => ("Ritual".to_owned(), "each"),
+            Read::Stash(stash) => (format!("{} stash", stash.tab), "each"),
+            Read::Text(_) => ("Expedition".to_owned(), if labels.iter().any(|l| l.caption.ends_with(" ea")) { "stack total unless marked ea" } else { "stack total" }),
+        };
+        let recognized = crate::price_flow::read_count(read);
+        let suffix = match labels.len() {
+            0 if recognized == 0 => "nothing recognized".into(),
+            0 if self.pricing.state(Instant::now()) == Some("Checking prices.") => "checking prices".into(),
+            0 if self.settings.overlay_floor > 0.0 => "no estimates shown".into(),
+            0 => "no estimates available".into(),
+            n => format!("{n}/{recognized} estimated · {basis}"),
+        };
+        (labels, crate::overlay::Header { at, pane: match read { Read::Ritual(r) => r.placement, _ => None }, caption: format!("{title} · {suffix}") })
+    }
+
+    fn labels_for(&self, read: &crate::scan::Read) -> Vec<crate::overlay::Label> {
+        use crate::{overlay::Label, scan::Read};
+        let now = chrono::Utc::now();
+        let phase = self.pricing.state(Instant::now());
+        let unknown = if phase == Some("Checking prices…") {
+            "Checking prices…"
+        } else if phase.is_some() {
+            "No price data"
+        } else {
+            "?"
+        };
+        let fallback = crate::prices::Book::default();
+        let eligible = if self.book.league == self.settings.league() {
+            &self.book
+        } else {
+            &fallback
+        };
+        let caption = |name: &str, qty: f64| match eligible.quote(name, now) {
+            Some(q) if self.meets_price_floor(q.value * qty) => {
+                let v = self.book.format(q.value * qty, &self.settings.price_unit);
+                if q.fresh {
+                    Some(v)
+                } else {
+                    Some(format!("~{v} · {}m", q.age_minutes))
+                }
+            }
+            Some(_) => None,
+            None => Some(unknown.into()),
+        };
+        match read {
+            Read::Stash(s) => s
+                .cells
+                .iter()
+                .filter_map(|c| {
+                    Some(Label {
+                        box_: c.rect,
+                        caption: caption(c.name.as_deref()?, 1.0)?,
+                        outside: false,
+                    })
+                })
+                .collect(),
+            Read::Ritual(s) => s
+                .cells
+                .iter()
+                .filter(|c| s.placement.is_some_and(|pane| pane.contains(c.rect)))
+                .filter_map(|c| {
+                    Some(Label {
+                        box_: c.rect,
+                        caption: match c.name.as_deref() {
+                            Some(n) => caption(n, 1.0)?,
+                            None => "?".into(),
+                        },
+                        outside: false,
+                    })
+                })
+                .collect(),
+            Read::Text(lines) => lines
+                .iter()
+                .filter_map(|l| {
+                    let mut r =
+                        crate::prices::reward_lines(std::slice::from_ref(&l.text), eligible)
+                            .into_iter();
+                    let item = r.next()?;
+                    Some(Label {
+                        box_: l.rect,
+                        caption: {
+                            let label = caption(&item.name, item.count as f64)?;
+                            if !item.count_known && label.as_bytes().first().is_some_and(|b|
+                                b.is_ascii_digit() || matches!(b, b'~' | b'<')) {
+                                format!("{label} ea")
+                            } else { label }
+                        },
+                        outside: true,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    unsafe fn selftest_price_bootstrap(&mut self) -> bool {
+        use crate::{
+            overlay::Frame,
+            price_flow::{Decision, Request},
+            prices::{Book, Failure, Refresh},
+            ritual_model::Rect,
+            scan::{Line, Read},
+        };
+        if !self.fixture {
+            return false;
+        }
+        self.book = Book::default();
+        self.pricing = crate::price_flow::Flow::default();
+        self.settings.overlay_floor = 0.0;
+        self.home();
+        let rect = Rect {
+            x: 80,
+            y: 30,
+            w: 164,
+            h: 20,
+        };
+        let stamp = chrono::Utc::now() - chrono::Duration::seconds(2);
+        let frame = Frame {
+            origin: (0, 0),
+            width: 720,
+            height: 500,
+            dpi: 96,
+        };
+        let now = Instant::now();
+        let req = Request {
+            league: self.settings.league().into(),
+            feeds: vec!["Expedition"],
+            manual: false,
+        };
+        let read = Read::Text(vec![
+            Line {
+                text: "2x Adaptive Alloy".into(),
+                rect,
+            },
+            Line {
+                text: "Expedition Logbook".into(),
+                rect: Rect { y: 52, ..rect },
+            },
+        ]);
+        if self.book.missing(&req.league, &req.feeds, stamp) != vec!["Expedition"]
+            || self.pricing.request(&req, now) != Decision::Start
+        {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.prices_update = Some(PriceJob {
+            req: req.clone(),
+            rx,
+        });
+        self.remember_scan_read(&read, stamp);
+        self.latest_scan = Some(SameSnapshot {
+            ticket: 0,
+            game: null_mut(),
+            since: now,
+            at: stamp,
+            frame,
+            league: req.league.clone(),
+            read,
+        });
+        self.receive_book(); // empty worker channel: must still be waiting
+        let Some(s) = &self.latest_scan else {
+            return false;
+        };
+        if self.prices_update.is_none()
+            || !self.sheet.caption.contains("Checking prices")
+            || self
+                .labels_for(&s.read)
+                .first()
+                .is_none_or(|l| l.caption != "Checking prices…")
+        {
+            return false;
+        }
+        let mut b = Book {
+            league: req.league.clone(),
+            source_at: Some(chrono::Utc::now()),
+            ..Book::default()
+        };
+        if b.exchange(&json!({
+            "core":{"primary":"chaos","rates":{}},
+            "items":[{"id":"a","name":"Adaptive Alloy"},{"id":"b","name":"Expedition Logbook"}],
+            "lines":[{"id":"a","primaryValue":3.0},{"id":"b","primaryValue":22.0}]
+        }))
+        .is_err()
+        {
+            return false;
+        }
+        if tx
+            .send(Refresh {
+                book: b,
+                updated: 1,
+                retained: 0,
+                failures: Vec::new(),
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.receive_book();
+        let Some(s) = &self.latest_scan else {
+            return false;
+        };
+        let got = self.labels_for(&s.read);
+        let (displayed, header) = self.scan_display(&s.read);
+        let ritual = Read::Ritual(crate::ritual::Ritual { found: vec!["Adaptive Alloy".into(), "Unknown".into()], cells: vec![
+            crate::ritual_model::Cell { name: Some("Adaptive Alloy".into()), rect, confidence: 0.0 },
+            crate::ritual_model::Cell { name: Some("Unknown".into()), rect, confidence: 0.0 },
+        ], placement: Some(rect), corroborated: true });
+        let (ritual_display, ritual_header) = self.scan_display(&ritual);
+        if displayed.len() != 2 || !header.caption.contains("Expedition") || !header.caption.contains("stack total")
+            || ritual_display.len() != 1 || ritual_display[0].caption != "3.00 c"
+            || !ritual_header.caption.contains("Ritual · 1/2 estimated · each")
+            || ritual_header.at != (rect.x, rect.y) {
+            eprintln!("Named scan summary or quote units failed");
+            return false;
+        }
+        if self.prices_update.is_some()
+            || self.sheet.when != Some(stamp)
+            || got.len() != 2
+            || got[0].box_.x != rect.x
+            || got[0].box_.y != rect.y
+            || got[0].caption != "6.00 c"
+            || got[1].caption != "22.00 c ea"
+            || self.scan.is_some()
+        {
+            return false;
+        }
+        let mut partial = ritual;
+        if let Read::Ritual(r) = &mut partial { r.placement = None; }
+        self.remember_scan_read(&partial, stamp);
+        if self.sheet.rows.len() != 2 || !self.sheet.caption.contains("no on-screen labels")
+            || !self.scan_display(&partial).0.is_empty()
+        {
+            eprintln!("Uncertain Ritual geometry lost Ledger rows or drew labels");
+            return false;
+        }
+        // A source refusal never evicts the successfully loaded cache or lifts
+        // its cooldown by retrying in the background.
+        if self.pricing.request(&req, now) != Decision::Start {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.prices_update = Some(PriceJob {
+            req: req.clone(),
+            rx,
+        });
+        if tx
+            .send(Refresh {
+                book: Book::default(),
+                updated: 0,
+                retained: 0,
+                failures: vec![Failure {
+                    feed: "Expedition",
+                    status: Some(403),
+                    retry_after: None,
+                    message: "Fixture".into(),
+                }],
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.receive_book();
+        if self.book.index.len() != 2
+            || !window_text(self.c.status).contains("(403)")
+            || !matches!(
+                self.pricing.request(&req, Instant::now()),
+                Decision::Backoff(_)
+            )
+        {
+            return false;
+        }
+        true
+    }
+
+    unsafe fn start_copy(&mut self, key: u32) {
+        use crate::diagnostics::Event;
+        self.log(Event::PriceCheck { phase: "hotkey_received", count: 0 });
+        if self.pending.is_some() {
+            return;
+        }
+        let h = game_window();
+        if h.is_null() {
+            self.log(Event::PriceCheck { phase: "game_not_foreground", count: 0 });
+            return;
+        }
+        self.pending = Some(Pending {
+            game: h,
+            key,
+            ticks: 0,
+            sequence: None,
+        });
+        SetTimer(self.root, TID, 25, None);
+    }
+    unsafe fn tick(&mut self) {
+        let Some(p) = self.pending.as_mut() else {
+            KillTimer(self.root, TID);
+            return;
+        };
+        p.ticks += 1;
+        if p.ticks >= 40 || GetForegroundWindow() != p.game {
+            let phase = if p.ticks >= 40 { "clipboard_timeout" } else { "focus_changed" };
+            self.log(crate::diagnostics::Event::PriceCheck { phase, count: 0 });
+            self.pending = None;
+            KillTimer(self.root, TID);
+            return;
+        }
+        if p.sequence.is_none()
+            && !down(VK_MENU)
+            && !down(VK_CONTROL)
+            && !down(VK_SHIFT)
+            && !down(p.key as u16)
+            && !down(b'C' as u16)
+        {
+            p.sequence = Some(GetClipboardSequenceNumber());
+            p.ticks = 0;
+            if !copy_key() {
+                self.log(crate::diagnostics::Event::PriceCheck { phase: "copy_failed", count: 0 });
+                self.pending = None;
+                KillTimer(self.root, TID);
+            }
+        }
+    }
+    unsafe fn on_clipboard(&mut self) {
+        let Some(p) = self.pending.as_ref() else {
+            return;
+        };
+        if p.sequence.is_none_or(|n| n == GetClipboardSequenceNumber())
+            || GetForegroundWindow() != p.game
+        {
+            return;
+        }
+        let game = p.game;
+        self.return_to = game;
+        self.pending = None;
+        KillTimer(self.root, TID);
+        let value = clipboard(self.root)
+            .ok_or("Clipboard unavailable. Try again.".to_string())
+            .and_then(|s| market::item(&s).map(|i| (i, s)));
+        if GetForegroundWindow() != game || IsIconic(game) != 0 {
+            self.log(crate::diagnostics::Event::PriceCheck { phase: "presentation_source_changed", count: 0 });
+            return;
+        }
+        match value {
+            Ok((i, s)) => {
+                self.log(crate::diagnostics::Event::PriceCheck { phase: "item_parsed", count: i["Mods"].as_array().map_or(0, Vec::len) });
+                self.item_view(i, &s);
+            }
+            Err(e) => {
+                self.log(crate::diagnostics::Event::PriceCheck { phase: "item_not_parsed", count: 0 });
+                self.home();
+                self.status(&e);
+            }
+        }
+        self.publish_style();
+        if GetForegroundWindow() == game && IsIconic(game) == 0 {
+            if matches!(self.mode, Mode::Price) {
+                let shown = self.present_price_surface(true);
+                self.log(crate::diagnostics::Event::PriceCheck {
+                    phase: if !shown { "presentation_failed" } else if self.price_focused { "presented_and_focused" } else { "presented_click_to_focus" },
+                    count: 0,
+                });
+            } else {
+                crate::window_surface::reveal(self.root, false, None, true);
+            }
+            theme::redraw(self.root);
+        }
+    }
+}
+unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(result)=tray::themed_message(msg,wp,lp) {return result;}
+    if let Some(r) = theme::paint_message(h, msg, wp, lp) {
+        return r;
+    }
+    if msg == WM_NCHITTEST {
+        let drag = APP.with(|a| {
+            a.try_borrow()
+                .ok()
+                .and_then(|a| {
+                    a.as_ref().map(|app| {
+                        let mut p = POINT {
+                            x: lp as i16 as i32,
+                            y: (lp >> 16) as i16 as i32,
+                        };
+                        ScreenToClient(h, &mut p);
+                        !matches!(app.mode, Mode::Price)
+                            && p.y >= 0
+                            && p.y < app.sp(46)
+                            && p.x >= 0
+                            && p.x
+                                < app.sp(if matches!(app.mode, Mode::Farm) {
+                                    430
+                                } else {
+                                    500
+                                })
+                    })
+                })
+                .unwrap_or(false)
+        });
+        if drag {
+            return HTCAPTION as isize;
+        }
+    }
+    if msg == WM_DESTROY {
+        PostQuitMessage(0);
+        return 0;
+    }
+    if msg == WM_MEASUREITEM
+        && [
+            price_ui::OFFER_ID,
+            crate::tooltip_ui::TOOLTIP_ID,
+            LIST,
+            HOME_ROWS,
+            FARM_ROWS,
+            filter_panel::F_ROWS,
+        ]
+        .into_iter()
+        .any(|id| wp == id as usize)
+        && lp != 0
+    {
+        let size = match wp as i32 {
+            LIST => 28,
+            crate::tooltip_ui::TOOLTIP_ID => 27,
+            HOME_ROWS => 35,
+            FARM_ROWS => 22,
+            filter_panel::F_ROWS => 51,
+            _ => price_ui::CARD_H,
+        };
+        (*(lp as *mut MEASUREITEMSTRUCT)).itemHeight = APP.with(|a| {
+            a.try_borrow()
+                .ok()
+                .and_then(|a| a.as_ref().map(|app| app.sp(size)))
+                .unwrap_or(size)
+        }) as u32;
+        return 1;
+    }
+    if msg == WM_DRAWITEM && lp != 0 {
+        let row = &*(lp as *const DRAWITEMSTRUCT);
+        if row.CtlType == ODT_COMBOBOX && [price_view::CURRENCY,price_view::PURCHASE,price_view::LISTED].contains(&(row.CtlID as i32)) {
+            price_ui::draw_combo(row,SendMessageW(row.hwndItem,WM_GETFONT,0,0) as HFONT);
+            return 1;
+        }
+        if row.CtlType == ODT_STATIC && row.CtlID as i32 == price_view::HEADERS {
+            let _ = APP.with(|a| {
+                let g=a.try_borrow().ok()?;
+                let app=g.as_ref()?;
+                price_ui::headings(row,app.font,app.dpi);
+                Some(())
+            });
+            return 1;
+        }
+        if row.CtlType == ODT_BUTTON {
+            if theme::price_editorial_button(row) { return 1; }
+            let font = SendMessageW(row.hwndItem, WM_GETFONT, 0, 0) as HFONT;
+            if filter_panel::editorial_button(row, font, row.CtlID as i32) {
+                return 1;
+            }
+            let current = window_text(row.hwndItem);
+            let primary = theme::is_primary(row.CtlID as i32)
+                || ([PRESET_EXACT,PRESET_LOWER].contains(&(row.CtlID as i32)) && current.starts_with('●'));
+            let base = theme::crest(
+                primary,
+                theme::is_hot(row.hwndItem),
+                row.itemState & ODS_SELECTED != 0,
+                row.itemState & ODS_DISABLED == 0,
+            );
+            price_ui::button(row, &current, font, base);
+            return 1;
+        }
+        if row.CtlType == ODT_LISTBOX && row.CtlID as i32 == crate::tooltip_ui::TOOLTIP_ID {
+            price_view::draw_mod_ink(row);
+            return 1;
+        }
+        let result = APP.with(|a| {
+            let guard = a.try_borrow().ok()?;
+            let app = guard.as_ref()?;
+            if row.CtlType != ODT_LISTBOX {
+                return None;
+            }
+            match row.CtlID as i32 {
+                price_ui::OFFER_ID => {
+                    let model = app.offer_rows.get(row.itemID as usize);
+                    price_ui::card(row,model.and_then(|r|app.offers.get(r.offer)),
+                        model.is_some_and(|r|app.full_offer==Some(r.offer)),row.itemID as usize,app.font,app.dpi);
+                }
+                HOME_ROWS => app.draw_sheet_row(row),
+                FARM_ROWS => app.draw_farm_row(row),
+                filter_panel::F_ROWS => app.draw_tier_row(row),
+                filter_panel::F_SOURCES => app.draw_filter_source(row),
+                _ => return None,
+            }
+            Some(1)
+        });
+        if let Some(r) = result {
+            return r;
+        }
+        // Paint re-entrancy can precede the final content's invalidation; no
+        // white placeholder even when callbacks arrive during construction.
+        price_ui::fill(row.hDC, row.rcItem, theme::list_base(row.CtlID as i32));
+        return 1;
+    }
+
+    if msg == WM_COMMAND && (wp & 65535) == 0 {
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+    let used = APP.with(|a| {
+        let Ok(mut guard) = a.try_borrow_mut() else {
+            return false;
+        };
+        let Some(app) = guard.as_mut() else {
+            return false;
+        };
+        match msg {
+            WM_COMMAND => app.command((wp & 65535) as i32, wp >> 16),
+            PRICE => {
+                app.dismiss_labels_now();
+                app.start_copy(wp as u32);
+            }
+            SCAN => app.manual_scan(),
+            HIDE_LABELS => app.scan_input_dismissal(wp),
+            WM_TIMER if wp == SCAN_WATCH => app.watch_scan(),
+            HIDEOUT if !app.fixture && app.settings.hideout_shortcut => {
+                app.dismiss_labels_now();
+                let target = lp as HWND;
+                crate::hideout::send(|| {
+                    !target.is_null()
+                        && game_window() == target
+                        && crate::hideout::idle_modifiers(|k| down(k))
+                });
+            }
+            price_view::PRICE_ESCAPE if matches!(app.mode,Mode::Price)=>app.price_escape(),
+            price_view::PRICE_ESCAPE=>{PostMessageW(h,WM_CLOSE,0,0);},
+            crate::tooltip_ui::TOGGLE_TOOLTIP | price_view::EDIT_TOOLTIP
+                if matches!(app.mode,Mode::Price)&&lp==app.c.tooltip as LPARAM =>
+                    app.toggle_tooltip(wp,msg==price_view::EDIT_TOOLTIP),
+            price_view::MOD_NAV if matches!(app.mode,Mode::Price) && lp==app.c.tooltip as LPARAM =>
+                app.navigate_mods(wp as u16),
+            price_view::MOD_SCROLL if matches!(app.mode,Mode::Price) && lp==app.c.tooltip as LPARAM => app.scroll_mods(wp as isize),
+            OFFER_PREVIEW if matches!(app.mode,Mode::Price)&&lp==app.c.table as LPARAM => {
+                if wp < app.offer_rows.len() {
+                    SendMessageW(app.c.table,LB_SETCURSEL,wp,0);
+                    app.show_selected_offer(false);
+                }
+            }
+            FRAME_RESULT => app.receive_scan(),
+            PRICE_BOOK => app.receive_book(),
+            FARM => {
+                app.return_to = GetForegroundWindow();
+                app.farm();
+                crate::window_surface::reveal(h, false, None, true);
+            }
+            tray::CALLBACK => {
+                if let Some(event) = tray::event(wp, lp, app.tray.modern) {
+                    let action = if event == 0 { app.tray.menu(wp) } else { event };
+                    app.tray_action(action);
+                }
+            }
+            n if app.tray.restart != 0 && n == app.tray.restart && !app.fixture => {
+                app.retry_tray();
+            }
+            WM_TIMER if wp == TRAY_RETRY && !app.fixture => app.retry_tray(),
+            MARKET => app.add_listing_results(),
+            filter_panel::F_PICK_TIER => app.filter_pick(wp as HWND),
+            filter_panel::F_PICK_SOURCE => app.filter_select_source(wp as HWND, lp != 0),
+            filter_panel::F_SOURCE_RESULT => app.read_filter_scan(),
+            filter_panel::F_SCROLL_TIER => app.filter_scrolled(wp as HWND),
+            WM_CLIPBOARDUPDATE => app.on_clipboard(),
+            WM_TIMER if wp == PIN_WATCH => {
+                if !app.pinned_price || !matches!(app.mode,Mode::Price) {
+                    KillTimer(h,PIN_WATCH);
+                } else if app.price_presented {
+                    let current=GetForegroundWindow();
+                    if current!=h && (current!=app.return_to || IsIconic(current)!=0)
+                        && (current.is_null() || GetAncestor(current,GA_ROOTOWNER)!=h) {
+                        app.price_focused=true;
+                        app.dismiss_price_if_current(app.price_generation,current);
+                    }
+                }
+            }
+            WM_TIMER if wp == TID => app.tick(),
+            WM_TIMER if wp == STATUS_TIMER && matches!(app.mode, Mode::Farm) => app.farm_timer(),
+            WM_ACTIVATE if matches!(app.mode, Mode::Price) && !app.fixture => {
+                if wp & 0xffff == WA_INACTIVE as usize {
+                    if app.price_focused {
+                        PostMessageW(h, DISMISS_PRICE, app.price_generation, 0);
+                    }
+                } else {
+                    app.price_focused = true;
+                }
+            }
+            DISMISS_PRICE => app.dismiss_price_if_current(wp, GetForegroundWindow()),
+            WM_CLOSE => {
+                let was_focused = GetForegroundWindow() == h;
+                app.price_generation = app.price_generation.wrapping_add(1);
+                app.price_presented = false;
+                app.price_focused = false;
+                app.pinned_price=false;
+                KillTimer(h,PIN_WATCH);
+                app.pending = None;
+                if matches!(app.mode, Mode::Filters) { app.close_filter_sources(false); }
+                app.clear_offers();
+                KillTimer(h, TID);
+                KillTimer(h, STATUS_TIMER);
+                if !app.tray.available && !app.trap_close_without_tray {
+                    // Never strand the app as a hidden process if Explorer has no tray.
+                    PostQuitMessage(0);
+                    return true;
+                }
+                ShowWindow(h, SW_HIDE);
+                if wp == 0 && was_focused && checked_game_window(app.return_to) {
+                    SetForegroundWindow(app.return_to);
+                }
+            }
+            _ => return false,
+        };
+        true
+    });
+    if used {
+        0
+    } else {
+        DefWindowProcW(h, msg, wp, lp)
+    }
+}
+pub fn report_error(detail: &str) {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            w(detail).as_ptr(),
+            w("Animori Poe Native Preview").as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+pub fn run(
+    fixture: Option<&str>,
+    selftest: bool,
+    minimized: bool,
+    render: Option<&Path>,
+) -> Result<(), String> {
+    run_inner(fixture, selftest, minimized, render, None, "price", false)
+}
+unsafe fn selftest_window_surface(root: HWND) -> anyhow::Result<()> {
+    use crate::window_surface::root_rect;
+    use anyhow::{Context, ensure};
+    let foreground = GetForegroundWindow();
+    APP.with(|a| {
+        let mut guard = a.borrow_mut();
+        let app = guard.as_mut().unwrap();
+        app.enter_idle(false);
+        app.trap_close_without_tray = false;
+    });
+    ensure!(IsWindowVisible(root) == 0 && GetForegroundWindow() == foreground, "Startup used focus or showed Home");
+    SendMessageW(root, tray::CALLBACK, 1, WM_LBUTTONUP as LPARAM);
+    ensure!(IsWindowVisible(root) != 0 && GetWindowLongW(root, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0,
+        "Explicit tray callback failed to show normal Home");
+    APP.with(|a| -> anyhow::Result<()> {
+        let mut a=a.borrow_mut();
+        let app=a.as_mut().context("Animated root")?;
+        app.tray_action(tray::SOUND_PACK);
+        ensure!(matches!(app.mode,Mode::Filters));
+        ensure!(window_text(app.root).contains("Animori Sound Pack"));
+        Ok(())
+    })?;
+    ShowWindow(root, SW_HIDE);
+    let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w("STATIC").as_ptr(), w("Animori private windowed game fixture").as_ptr(),
+        WS_POPUP, -1710, 110, 1280, 1000, null_mut(),null_mut(),GetModuleHandleW(null()),null());
+    ensure!(!h.is_null(), "Cannot create the private game stand-in");
+    SetWindowPos(h, HWND_TOPMOST, -1710,110,1280,1000, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let result = APP.with(|a| -> anyhow::Result<()> {
+        let mut guard = a.borrow_mut();
+        let app = guard.as_mut().unwrap();
+        let work = RECT { left: -1710, top: 110, right: -430, bottom: 1110 };
+        app.fixture_work_area = Some(work);
+        app.return_to = h;
+        let sample = "Item Class: Rings\nRarity: Rare\nStorm Loop\nGold Ring\n--------\n+45% to Fire Resistance\n+45% to Cold Resistance";
+        let item = market::item(sample).map_err(|e| anyhow::anyhow!(e))?;
+        app.item_view(item, sample);
+        ShowWindow(root, SW_SHOWMINNOACTIVE);
+        ensure!(IsIconic(root) != 0, "Minimized-window regression fixture did not become iconic");
+        ensure!(app.present_price_surface(false), "Price surface not restored/presented");
+        let ex = GetWindowLongW(root, GWL_EXSTYLE) as u32;
+        let initial = root_rect(root).context("No positioned window bounds")?;
+        ensure!(ex & WS_EX_TOPMOST != 0 && initial.left >= work.left && initial.top >= work.top
+            && initial.right <= work.right && initial.bottom <= work.bottom, "Price appears outside the selected game work area");
+        let mut sibling = root;
+        let mut higher_than_game = false;
+        for _ in 0..64 {
+            sibling = GetWindow(sibling, GW_HWNDNEXT);
+            if sibling == h {higher_than_game = true; break;}
+            if sibling.is_null() {break;}
+        }
+        ensure!(higher_than_game, "Price surface is behind a topmost game stand-in");
+        app.command(BCHECK, 0);
+        let expanded = root_rect(root).context("No expanded bounds")?;
+        ensure!(app.expanded_body && expanded.left >= work.left && expanded.right <= work.right
+            && expanded.top >= work.top && expanded.bottom <= work.bottom, "Offers moved Price out of its game work area");
+        let generation = app.price_generation;
+        app.price_focused = true;
+        app.dismiss_price_if_current(generation.wrapping_sub(1), h);
+        ensure!(IsWindowVisible(root) != 0, "A stale dismissal hid a newer Price view");
+        app.dismiss_price_if_current(generation, root);
+        ensure!(IsWindowVisible(root) != 0, "A queued dismissal hid a refocused Price view");
+        app.dismiss_price_if_current(generation, h);
+        ensure!(IsWindowVisible(root) == 0, "Price did not dismiss when it actually lost focus");
+        let frame = crate::overlay::Frame::window(h).context("Missing windowed client screen geometry")?;
+        ensure!(frame.origin.0 < 0 && frame.origin.1 != 0 && crate::overlay::matches_window_frame(h,frame));
+        SetWindowPos(h, null_mut(), -1640,113,1280,1000, SWP_NOACTIVATE | SWP_NOZORDER);
+        ensure!(!crate::overlay::matches_window_frame(h,frame), "Alt+F reused coordinates after the window moved");
+        Ok(())
+    });
+    DestroyWindow(h);
+    result
+}
+
+pub fn verify_window_surface() -> Result<(), String> {
+    run_inner(None, true, true, None, Some(1.25), "window-selftest", false)
+}
+pub fn render_visible(scene: &str, scale: u32, path: &Path) -> Result<(), String> {
+    render_scene(scene, scale, path, true)
+}
+pub fn render_ink(scene: &str, scale: u32, path: &Path) -> Result<(), String> {
+    render_scene(scene, scale, path, false)
+}
+fn render_scene(scene: &str, scale: u32, path: &Path, visible: bool) -> Result<(), String> {
+    if ![
+        "home",
+        "home-empty",
+        "tray-ink",
+        "filters",
+        "filters-bottom",
+        "filters-empty",
+        "filters-picker",
+        "filters-picker-empty",
+        "settings",
+        "farm",
+        "price",
+        "unique",
+        "weapon",
+        "price-empty",
+        "price-blocked",
+        "price-consent",
+        "price-long-offers",
+        "price-offer-scroll",
+        "price-position",
+        "ee2-trade-controls",
+        "ee2-advanced",
+        "ee2-base",
+        "oro-live",
+        "oro-ready",
+        "oro-inline",
+        "oro-wheel",
+        "rare-compact",
+        "rare-wheel",
+        "scan",
+    ]
+    .contains(&scene)
+    {
+        return Err("Unknown Ink fixture scene".into());
+    }
+    let item = if matches!(scene,"oro-live"|"oro-ready"|"oro-inline"|"oro-wheel") {
+        price_view::ORO_SAMPLE
+    } else if matches!(scene,"rare-wheel"|"ee2-base") {
+        "Item Class: One Hand Swords\nRarity: Rare\nPreview Wheel Sword\nAncestral Sword\n--------\nPhysical Damage: 269-508\nFire Damage: 51-87\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.54\n--------\nItem Level: 81\n--------\n186% increased Physical Damage\nAdds 33 to 61 Physical Damage\n36% increased Attack Speed\n+28 to Strength\n+32% to Cold Resistance\n+101 to Accuracy Rating\n26% increased Critical Hit Chance\n+4 to Level of all Melee Skills"
+    } else if matches!(scene, "price-long-offers" | "price-offer-scroll" | "rare-compact") {
+        "Item Class: One Hand Swords\nRarity: Rare\nPreview Search Sword\nAncestral Sword\n--------\nPhysical Damage: 269-508\nFire Damage: 51-87\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.54\n--------\nItem Level: 81\n--------\n186% increased Physical Damage\nAdds 33 to 61 Physical Damage\n36% increased Attack Speed"
+    } else if scene == "weapon" {
+        "Item Class: Crossbows\nRarity: Rare\nExample Crossbow\nSiege Crossbow\n--------\nPhysical Damage: 335-451\nCold Damage: 35-53\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.38\n--------\nItem Level: 82\n--------\n172% increased Physical Damage\nAdds 35 to 53 Cold Damage"
+    } else if scene == "unique" {
+        "Item Class: Rings\nRarity: Unique\nBlackheart\nIron Ring\n--------\nAdds 1 to 4 Physical Damage to Attacks\n--------\n+20 to maximum Life\n5% of Physical Attack Damage Leeched as Life"
+    } else {
+        "Item Class: Rings\nRarity: Rare\nStorm Loop\nGold Ring\n--------\n+45% to Fire Resistance\n+45% to Cold Resistance\n+32% to Chaos Resistance\n+126 to maximum Life"
+    };
+    run_inner(
+        Some(item),
+        true,
+        false,
+        Some(path),
+        Some(scale as f64 / 100.0),
+        scene,
+        visible,
+    )
+}
+fn run_inner(
+    fixture: Option<&str>,
+    selftest: bool,
+    minimized: bool,
+    render: Option<&Path>,
+    force_dpi: Option<f64>,
+    scene: &str,
+    visible: bool,
+) -> Result<(), String> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null() {
+            return Err("Windows could not establish physical per-monitor coordinates.".into());
+        }
+        let harness = selftest || fixture.is_some();
+        let name = if harness {
+            format!("Local\\AnimoriPoe.Fixture-{}", std::process::id())
+        } else {
+            "Local\\AnimoriPoe.SourcePreview".into()
+        };
+        let mutex = CreateMutexW(null(), 0, w(&name).as_ptr());
+        if mutex.is_null() {
+            return Err("Cannot lock preview instance".into());
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(mutex);
+            // Launch is tray-only, including duplicate launches. Existing
+            // processes are not messaged, activated or repositioned.
+            return Ok(());
+        }
+        let store = if selftest {
+            Store::test_window()
+        } else {
+            Store::preview().map_err(|e| e.to_string())?
+        };
+        let settings = store.settings();
+        let ledger = store.ledger();
+        let book = store.book().unwrap_or_default();
+        let settings_valid = settings.is_ok();
+        let ledger_valid = ledger.is_ok();
+        let settings = settings.unwrap_or_default();
+        let ledger = ledger.unwrap_or_default();
+        KEY_HIDEOUT.store(settings.hideout_shortcut, Ordering::Relaxed);
+        if let Some(key) = parse_key(&settings.item_check_key) {
+            KEY_PRICE.store(key, Ordering::Relaxed);
+        }
+        if let Some(key) = parse_key(&settings.toggle_key) {
+            KEY_SCAN.store(key, Ordering::Relaxed);
+        }
+        let name = w("AnimoriPoeNative");
+        let module = GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: module,
+            lpszClassName: name.as_ptr(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: GetStockObject(BLACK_BRUSH) as HBRUSH,
+            ..std::mem::zeroed()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err("Cannot register native window".into());
+        }
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            name.as_ptr(),
+            w("Animori Poe").as_ptr(),
+            WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            662,
+            525,
+            null_mut(),
+            null_mut(),
+            module,
+            null(),
+        );
+        if h.is_null() {
+            return Err("Cannot create native window".into());
+        }
+        MAIN.store(h as isize, Ordering::Release);
+        let font = CreateFontW(
+            -14,
+            0,
+            0,
+            0,
+            FW_NORMAL as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            w("Segoe UI").as_ptr(),
+        );
+        let listener = !harness && AddClipboardFormatListener(h) != 0;
+        let hook = if !harness {
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), module, 0)
+        } else {
+            null_mut()
+        };
+        let diag = (!harness).then(|| crate::diagnostics::Diagnostics::new(store.data_dir()));
+        if let Some(d) = &diag {
+            d.log(crate::diagnostics::Event::Started {
+                keyboard: !hook.is_null(),
+                clipboard: listener,
+                cached: book.index.len(),
+            });
+        }
+        APP.with(|a| {
+            let mut borrow = a.borrow_mut();
+            *borrow = Some(App {
+                root: h,
+                font,
+                dpi: 1.0,
+                force_dpi,
+                view_size: (1010, 666),
+                folded_mods: false,
+                all_mods: false,
+                price_advanced: false,
+                collapse_seller: false,
+                range_edit: None,
+                expanded_body: false,
+                card: None,
+                tooltip: Vec::new(),
+                raw_item: String::new(),
+                showing_raw: false,
+                full_offer: None,
+                sheet: desk::Sheet::default(),
+                visible_rewards: Vec::new(),
+                advanced: false,
+                filter_ui: filter_panel::FiltersUi::default(),
+                store,
+                settings,
+                ledger,
+                settings_valid,
+                ledger_valid,
+                mode: Mode::Home,
+                c: Controls::default(),
+                item: Value::Null,
+                filters: vec![],
+                pending: None,
+                scan_mouse: null_mut(),
+                return_to: null_mut(),
+                market: None,
+                market_cancel: None,
+                cursor: None,
+                offer_window: None,
+                offers: Vec::new(),
+                offer_rows: Vec::new(),
+                offer_opt_in_pending: false,
+                price_generation: 0,
+                price_focused: false,
+                price_presented: false,
+                price_placement: None,
+                price_work_area: None,
+                fixture_work_area: None,
+                scan: None,
+                prices_update: None,
+                pricing: crate::price_flow::Flow::default(),
+                latest_scan: None,
+                diag,
+                book,
+                fixture: harness,
+                broad: false,
+                exact_base:false,
+                pinned_price:false,
+                preset_drafts:[None,None],
+                listing_preference:None,
+                last_selected: None,
+                tray: tray::Tray::create(h, !harness),
+                trap_close_without_tray: selftest,
+            });
+            let app = borrow.as_mut().unwrap();
+            if render.is_some()&&(scene.starts_with("price")||scene.starts_with("oro")
+                ||matches!(scene,"weapon"|"unique"|"rare-compact")){
+                app.fixture_work_area=Some(RECT{ left:0,top:0,right:1920,bottom:1040 });
+            }
+            if let Some((i, s)) = fixture.and_then(|s| market::item(s).ok().map(|i| (i, s))) {
+                app.item_view(i, s);
+            } else {
+                app.home();
+            }
+            if !harness && (hook.is_null() || !listener) {
+                app.status("Global hotkeys or clipboard listening could not be started.");
+            }
+        });
+
+        let success = if let Some(path) = render {
+            let ready = APP.with(|a| {
+                let mut guard = a.borrow_mut();
+                let app = guard.as_mut().unwrap();
+                match scene {
+                    "home" | "scan" => {
+                        app.sheet = desk::Sheet::sample();
+                        app.home();
+                    }
+                    "home-empty" => app.home(),
+                    "filters" | "filters-bottom" => {
+                        let input = match filter_panel::visible_sample() {
+                            Ok(input) => input,
+                            Err(error) => {
+                                eprintln!("Cannot open Filters proof fixture: {error}");
+                                return false;
+                            }
+                        };
+                        app.filter_ui.const_sample = Some(input);
+                        app.build_filters();
+                        if scene == "filters-bottom" {
+                            app.filter_command(filter_panel::F_NEXT);
+                        }
+                    }
+                    "filters-empty" => app.build_filters(),
+                    "filters-picker" | "filters-picker-empty" => {
+                        if let Err(error) = app.picker_proof(scene == "filters-picker-empty") {
+                            eprintln!("Cannot prepare Filters picker proof: {error}");
+                            return false;
+                        }
+                    }
+                    "settings" => app.build_settings(),
+                    "farm" => {
+                        let now = chrono::Utc::now();
+                        let duration = chrono::Duration::minutes;
+                        app.ledger.active = Some(OpenRun {
+                            league: app.settings.league().into(),
+                            mechanic: "Expedition".into(),
+                            cost: 55.0,
+                            start: now - duration(7),
+                        });
+                        for (i, cost, loot, sold) in [
+                            (3, 52., 65., Some(63.)),
+                            (2, 58., 53., Some(45.)),
+                            (1, 55., 87., Some(76.)),
+                        ] {
+                            let end = now - duration(8 + i * 10);
+                            app.ledger.runs.push(Run {
+                                entry: OpenRun {
+                                    league: app.settings.league().into(),
+                                    mechanic: "Expedition".into(),
+                                    cost,
+                                    start: end - duration(10),
+                                },
+                                loot,
+                                sold,
+                                end,
+                            });
+                        }
+                        app.farm();
+                    }
+                    "oro-live" | "oro-ready" | "oro-inline" | "oro-wheel" => {
+                        if let Err(error)=app.oro_fixture(scene!="oro-ready"){
+                            eprintln!("Oro filter proof: {error:#}");
+                            return false;
+                        }
+                        if scene=="oro-inline"{
+                            let Some(idx)=app.tooltip.iter().position(|m|m.text=="17% increased Attack Speed") else{return false;};
+                            app.toggle_tooltip(idx,true);
+                        }
+                    }
+                    "price" => {
+                        app.command(BCHECK, 0);
+                    }
+                    "price-consent" => app.live_offer_opt_in(),
+                    "ee2-trade-controls" | "ee2-advanced" => {
+                        app.command(price_view::PRICE_ADVANCED, 0);
+                        SendMessageW(app.c.currency,CB_SETCURSEL,4,0);
+                        app.command(price_view::CURRENCY,CBN_SELCHANGE as usize);
+                        SendMessageW(app.c.purchase,CB_SETCURSEL,2,0);
+                        app.command(price_view::PURCHASE,CBN_SELCHANGE as usize);
+                        SendMessageW(app.c.listed,CB_SETCURSEL,2,0);
+                        app.command(price_view::LISTED,CBN_SELCHANGE as usize);
+                        app.command(price_view::SELLERS,0);
+                        if !app.current_query().is_ok_and(|q|
+                            q["query"]["status"]["option"]=="online" &&
+                            q["query"]["filters"]["trade_filters"]["filters"]["price"]["option"]=="exalted_divine" &&
+                            q["query"]["filters"]["trade_filters"]["filters"]["indexed"]["option"]=="3days" &&
+                            q["query"]["filters"]["trade_filters"]["filters"]["collapse"]["option"]=="true"
+                        ){return false;}
+                        if scene=="ee2-trade-controls" {
+                            app.command(price_view::PRICE_ADVANCED, 0);
+                            app.command(BCHECK,0);
+                            if app.offers.is_empty()||!app.offers.iter().all(|r|r.currency=="divine"||r.currency=="exalted"){return false;}
+                        }
+                    }
+                    "ee2-base" => {
+                        app.command(price_view::ITEM_PRESET,0);
+                        if !app.current_query().is_ok_and(|q|q["query"]["type"]=="Ancestral Sword" &&
+                            q["query"]["filters"]["type_filters"]["filters"]["ilvl"]["min"]==81) {return false;}
+                        if app.tooltip.first().is_none_or(|t|!t.text.starts_with("Item Level")){return false;}
+                    }
+                    "price-position" => {
+                        app.fixture_work_area = Some(RECT { left: -2010, top: -120, right: -30, bottom: 1290 });
+                        app.resize(true);
+                    }
+                    "price-long-offers" | "price-offer-scroll" | "rare-compact" | "rare-wheel" => {
+                        if let Err(error) = app.long_offer_fixture(scene == "price-offer-scroll") {
+                            eprintln!("Long offer fixture: {error}");
+                            return false;
+                        }
+                        if matches!(scene,"rare-compact"|"rare-wheel"){app.price_escape();}
+                    }
+                    "price-blocked" => {
+                        app.status("Official trade refused direct listings. Advanced has the official trade link.");
+                        show(app.c.no_offers,"Official trade refused direct listings.");
+                    }
+                    "weapon" | "price-empty" | "unique" | "tray-ink" => (),
+                    _ => return false,
+                }
+                if matches!(app.mode,Mode::Price)
+                    && let Err(e)=app.verify_compact_geometry() {
+                    eprintln!("Compact window proof: {e:#}");
+                    return false;
+                }
+                true
+            });
+            ready
+                && (if scene=="tray-ink" {
+                    tray::prove(h,path).map_err(|e|format!("Tray fixture: {e:#}"))
+                } else if visible {
+                    crate::visible_probe::show_capture(h, path, &PAINT_COUNT, || {
+                        if matches!(scene,"oro-wheel"|"rare-wheel") {
+                            price_view::prove_mod_wheel(h,scene=="rare-wheel")
+                                .map_err(|error|format!("Mod wheel proof: {error:#}"))
+                        } else {Ok(())}
+                    })
+                } else {
+                    price_ui::snapshot(h, path)
+                })
+                .map_err(|e| {
+                    eprintln!("Render: {e}");
+                    e
+                })
+                .is_ok()
+        } else if scene == "window-selftest" {
+            match selftest_window_surface(h) {
+                Ok(()) => { println!("Hidden startup, real tray callback, restored topmost Price, off-axis bounds, stale dismissal and moved game geometry verified."); true }
+                Err(error) => { eprintln!("Window surface test: {error:#}"); false }
+            }
+        } else if selftest {
+            let panels_ok = APP.with(|a| {
+                let mut guard = a.borrow_mut();
+                let app = guard.as_mut().unwrap();
+                if app.filters.len()<3 || app.expanded_body || app.range_edit.is_some(){
+                    return false;
+                }
+                let Some(index) = app
+                    .filters
+                    .iter()
+                    .position(|f| f.id == "pseudo.pseudo_total_elemental_resistance")
+                else {
+                    return false;
+                };
+                let Some(row)=app.tooltip.iter().position(|t|t.index==Some(index))else{return false;};
+                app.toggle_tooltip(row,true);
+                let write=|a:&App,l:&str,h:&str|{show(a.c.range_min,l);show(a.c.range_max,h);};
+                write(app,"85","100");
+                let Ok(q) = app.current_query() else {
+                    return false;
+                };
+                if q["query"]["stats"][0]["filters"]
+                    .as_array()
+                    .is_none_or(|x| {
+                        !x.iter().any(|f| {
+                            f["id"] == "pseudo.pseudo_total_elemental_resistance"
+                                && f["value"]["min"].as_f64() == Some(85.0)
+                        })
+                    })
+                {
+                    return false;
+                }
+                app.command(price_view::ITEM_PRESET,0);
+                if !app.current_query().is_ok_and(|q|q["query"]["type"]=="Gold Ring"){return false;}
+                app.command(price_view::ITEM_PRESET,0);
+                if !app.current_query().is_ok_and(|q|q["query"]["type"].is_null()
+                    && q["query"]["stats"][0]["filters"].as_array().is_some_and(|v|v.iter().any(|f|f["id"]=="pseudo.pseudo_total_elemental_resistance" && f["value"]["min"]==85))){return false;}
+                let Some(row)=app.tooltip.iter().position(|t|t.index==Some(index))else{return false;};
+                app.toggle_tooltip(row,true);
+                write(app,"101","100");
+                if app.current_query().is_ok(){return false;}
+                write(app,"85","100");
+                let mut l: RECT = std::mem::zeroed();
+                let mut r: RECT = std::mem::zeroed();
+                let mut f: RECT = std::mem::zeroed();
+                GetWindowRect(app.c.tooltip, &mut l);
+                GetWindowRect(app.c.table, &mut r);
+                GetWindowRect(app.c.range_min, &mut f);
+                if GetWindowLongW(app.c.tooltip, GWL_STYLE) as u32 & WS_VISIBLE == 0
+                    || !app.tooltip.iter().any(|r|r.text=="+126 to maximum Life")
+                    || app.tooltip.iter().any(|r|r.text.starts_with("Item Class:"))
+                    || !((l.left-r.left).abs()<4 && l.bottom<=f.top && f.bottom<r.top && r.bottom-r.top>=app.sp(27)*4)
+                {
+                    return false;
+                }
+                app.command(SHOW_DETAILS,0);
+                if !window_text(app.c.details).contains("Item Class:"){return false;}
+                app.command(SHOW_DETAILS,0);
+                // Explicit opt-in is persisted, but neither click performs a request.
+                app.settings.anonymous_listings=false;
+                app.live_offer_opt_in();
+                if !app.offer_opt_in_pending || app.settings.anonymous_listings || app.market.is_some(){return false;}
+                app.live_offer_opt_in();
+                if app.offer_opt_in_pending || !app.store.settings().is_ok_and(|s|s.anonymous_listings) || app.market.is_some(){return false;}
+                write(app,"101","100");
+                app.command(BCHECK, 0);
+                if !app.offers.is_empty(){return false;}
+                write(app,"85","100");
+                app.command(BCHECK, 0);
+                if SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=3 || !app.expanded_body {
+                    return false;
+                }
+                let original=SendMessageW(app.c.table,LB_GETCOUNT,0,0);
+                let original_top=SendMessageW(app.c.table,LB_GETTOPINDEX,0,0);
+                app.command(price_view::PRICE_ADVANCED,0);
+                if !app.price_advanced || app.verify_compact_geometry().is_err() {return false;}
+                app.price_escape();
+                if app.price_advanced || app.verify_compact_geometry().is_err()
+                    || SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=original
+                    || SendMessageW(app.c.table,LB_GETTOPINDEX,0,0)!=original_top {return false;}
+                app.show_selected_offer(false);
+                if app.full_offer != Some(0) || !window_text(app.c.details).contains("+52% to Cold Resistance")
+                    || SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=original {return false;}
+                app.price_escape();
+                if app.full_offer.is_some() || !app.tooltip.iter().any(|l|l.text=="+45% to Cold Resistance"){return false;}
+                app.command(MORE_OFFERS,0);
+                if SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=5 || app.cursor.is_some(){return false;}
+                SendMessageW(app.c.purchase,CB_SETCURSEL,1,0);
+                app.command(price_view::PURCHASE,CBN_SELCHANGE as usize);
+                if !app.current_query().is_ok_and(|q|q["query"]["status"]["option"]=="available"){return false;}
+                SendMessageW(app.c.purchase,CB_SETCURSEL,0,0);
+                app.command(price_view::PURCHASE,CBN_SELCHANGE as usize);
+                if !app.current_query().is_ok_and(|q|q["query"]["status"]["option"]=="securable"){return false;}
+                SendMessageW(app.c.currency,CB_SETCURSEL,3,0);
+                app.command(price_view::CURRENCY,CBN_SELCHANGE as usize);
+                app.command(BCHECK,0);
+                if app.offers.is_empty() || app.offers.iter().any(|o|o.currency!="chaos") {return false;}
+                SendMessageW(app.c.listed,CB_SETCURSEL,1,0);
+                app.command(price_view::LISTED,CBN_SELCHANGE as usize);
+                if app.cursor.is_some() || app.market.is_some() || !app.offers.is_empty()
+                    || !app.current_query().is_ok_and(|q|q["query"]["filters"]["trade_filters"]["filters"]["indexed"]["option"]=="1day"){
+                    return false;
+                }
+                app.command(price_view::SELLERS,0);
+                if !app.current_query().is_ok_and(|q|q["query"]["filters"]["trade_filters"]["filters"]["collapse"]["option"]=="true"){
+                    return false;
+                }
+                app.command(PRESET_CLEAR,0);
+                if SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=0 || !app.offers.is_empty()||app.expanded_body {
+                    return false;
+                }
+                app.command(PRESET_EXACT,0);
+                let item=market::item(price_view::ORO_SAMPLE).expect("Oro fixture");
+                app.item_view(item,price_view::ORO_SAMPLE);
+                if let Err(error)=app.oro_fixture(false){
+                    eprintln!("Unique tooltip/editor proof: {error:#}");
+                    return false;
+                }
+                if let Err(error) = app.long_offer_fixture(true) {
+                    eprintln!("Long offer native geometry: {error}");
+                    return false;
+                }
+                app.command(UI_MODE,0);
+                if !matches!(app.mode,Mode::Home) || app.c.table.is_null(){return false;}
+                app.command(BSETTINGS,0);
+                if !matches!(app.mode,Mode::Settings){return false;}
+                show(app.c.b,"Alt+Q");
+                show(app.c.d,"Alt+W");
+                show(app.c.floor,"3");
+                app.command(BSAVE,0);
+                let Ok(persisted)=app.store.settings()else{return false;};
+                if persisted.item_check_key!="Alt+Q" || persisted.toggle_key!="Alt+W" || persisted.overlay_floor!=3.0 {
+                    eprintln!("Settings round trip: {} {} {} ({})",persisted.item_check_key,persisted.toggle_key,persisted.overlay_floor,window_text(app.c.status));
+                    return false;
+                }
+                if let Err(e) = app.filters_fixture_test() {
+                    eprintln!("Filters UI fixture: {e:#}");return false;
+                }
+                app.command(BTN_MODE,0);
+                if !matches!(app.mode,Mode::Farm)||app.c.table.is_null(){return false;}
+                show(app.c.b,"40");
+                app.command(BSAVE,0);
+                if app.ledger.active.is_none(){return false;}
+                app.book.league=app.settings.league().into();
+                app.book.source_at=Some(chrono::Utc::now());
+                if app.book.exchange(&json!({"core":{"primary":"chaos","rates":{}},"items":[{"id":"ex","name":"Exalted Orb"}],"lines":[{"id":"ex","primaryValue":5}]})).is_err(){return false;}
+                show(app.c.reward_name,"Exalted Orb");
+                show(app.c.reward_qty,"10");
+                app.command(BQUOTE,0);
+                if checked_number(&window_text(app.c.c))!=Some(50.0){return false;}
+                show(app.c.d,"42");
+                app.command(BSAVE,0);
+                let Ok(ledger)=app.store.ledger()else{return false;};
+                if ledger.active.is_some() || ledger.runs.len()!=1 || ledger.runs[0].cash()!=Some(2.0){return false;}
+                SendMessageW(app.c.table,LB_SETCURSEL,0,0);
+                app.command(FARM_ROWS,1);
+                show(app.c.sale_edit,"45");
+                app.command(BADD,0);
+                app.store.ledger().ok().is_some_and(|l|l.runs[0].cash()==Some(5.0)) && app.selftest_price_bootstrap()
+            });
+            // Dispatch synthetic WM_APP from a hidden window; no shell icon,
+            // production focus changes, user inputs or registry.
+            SendMessageW(h, tray::CALLBACK, 1, WM_LBUTTONUP as isize);
+            let show_ok = APP.with(|a| {
+                a.borrow()
+                    .as_ref()
+                    .is_some_and(|a| matches!(a.mode, Mode::Home))
+            });
+            APP.with(|a| a.borrow_mut().as_mut().unwrap().tray_action(tray::SETTINGS));
+            let settings_ok = APP.with(|a| {
+                a.borrow()
+                    .as_ref()
+                    .is_some_and(|app| matches!(app.mode, Mode::Settings))
+            });
+            APP.with(|a| a.borrow_mut().as_mut().unwrap().tray_action(tray::JOURNAL));
+            let journal_ok = APP.with(|a| {
+                a.borrow()
+                    .as_ref()
+                    .is_some_and(|a| matches!(a.mode, Mode::Farm))
+            });
+            SendMessageW(h, WM_CLOSE, 0, 0);
+            APP.with(|a| a.borrow_mut().as_mut().unwrap().tray_action(tray::EXIT));
+            let mut quit: MSG = std::mem::zeroed();
+            let exited = (0..128).any(|_| {
+                PeekMessageW(&mut quit, null_mut(), 0, 0, PM_REMOVE) != 0 && quit.message == WM_QUIT
+            });
+            if !(panels_ok && show_ok && settings_ok && journal_ok && exited) {
+                eprintln!(
+                    "selftest details: panels={panels_ok}, show={show_ok}, journal={journal_ok}, exit={exited} (msg={}, wparam={})",
+                    quit.message, quit.wParam
+                );
+            }
+            panels_ok && show_ok && settings_ok && journal_ok && exited
+        } else {
+            APP.with(|a| a.borrow_mut().as_mut().unwrap().enter_idle(fixture.is_some() && !minimized));
+            let mut m: MSG = std::mem::zeroed();
+            while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                if IsDialogMessageW(h, &m) == 0 {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            }
+            true
+        };
+        if listener {
+            RemoveClipboardFormatListener(h);
+        }
+        if !hook.is_null() {
+            UnhookWindowsHookEx(hook);
+        }
+        crate::overlay::hide();
+        let current_font = APP
+            .with(|a| {
+                a.borrow_mut().take().map(|app| {
+                    if selftest {
+                        app.store.clean_test_window();
+                    }
+                    app.font
+                })
+            })
+            .unwrap_or(font);
+        MAIN.store(0, Ordering::Release);
+        DestroyWindow(h);
+        if !current_font.is_null() {
+            DeleteObject(current_font);
+        }
+        CloseHandle(mutex);
+        if success {
+            if selftest {
+                if render.is_some() {
+                    println!("Rendered native Ink fixture window; no game UI or account read");
+                } else {
+                    println!(
+                        "Win32 UI smoke: price-cache bootstrap, delayed same-snapshot reprice, denied-cache fallback, filters, journal, tray OK"
+                    );
+                }
+            }
+            Ok(())
+        } else {
+            Err("Win32 UI smoke failed".into())
+        }
+    }
+}

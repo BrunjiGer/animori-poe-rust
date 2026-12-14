@@ -1,0 +1,230 @@
+{
+  "search": {
+    "id": "example_search",
+    "total": 17,
+    "result": [
+      "../invalid",
+      "row01",
+      "row02",
+      "row03",
+      "row04",
+      "row05",
+      "row06",
+      "row06",
+      "row07",
+      "row08",
+      "row09",
+      "row10",
+      "row11",
+      "row12"
+    ]
+  },
+  "page1": {
+    "result": [
+      {
+        "id": "row09",
+        "item": {
+          "name": "Grief Band",
+          "typeLine": "Gold Ring",
+          "baseType": "Gold Ring",
+          "ilvl": 82,
+          "frameType": 2,
+          "explicitMods": [
+            "+77 to maximum Life",
+            "+46% to Fire Resistance",
+            "+44% to Cold Resistance"
+          ]
+        },
+        "listing": {
+          "indexed": "2026-12-14T10:20:18Z",
+          "price": {
+            "type": "~price",
+            "amount": 3,
+            "currency": "divine"
+          },
+          "method": "securable"
+        }
+      },
+      {
+        "id": "row02",
+        "item": {
+          "name": "Cinder Grip",
+          "typeLine": "Gold Ring",
+          "baseType": "Gold Ring",
+          "ilvl": 82,
+          "frameType": 2,
+          "explicitMods": [
+            "+2% to all Elemental Resistances"
+          ]
+        },
+        "listing": {
+          "indexed": "2026-12-14T10:20:18Z",
+          "price": {
+            "type": "~price",
+            "amount": 0,
+            "currency": "divine"
+          },
+          "method": "securable"
+        }
+      },
+      {
+        "id": "row01",
+        "item": {
+          "name": "Amber Coil",
+          "typeLine": "Gold Ring",
+          "baseType": "Gold Ring",
+          "ilvl": 82,
+          "frameType": 2,
+          "implicitMods": [
+            "+10% increased Rarity of Items found"
+          ],
+          "explicitMods": [
+            "+52% to Cold Resistance",
+            "+43% to Lightning Resistance",
+            "+57 to maximum Life"
+          ],
+          "properties": [
+            {
+              "name": "Quality (Resistance Modifiers)",
+              "values": [
+                [
+                  "20%",
+                  1
+                ]
+              ],
+              "displayMode": 0
+            }
+          ],
+          "requirements": [
+            {
+              "name": "Level",
+              "values": [
+                [
+                  "65",
+                  0
+                ]
+              ],
+              "displayMode": 0
+            }
+          ]
+        },
+        "listing": {
+          "indexed": "2026-12-14T10:20:18Z",
+          "price": {
+            "type": "~price",
+            "amount": 22,
+            "currency": "chaos"
+          },
+          "method": "securable"
+        }
+      },
+      {
+        "id": "row04",
+        "item": {
+          "name": "Dire Eye",
+          "typeLine": "Gold Ring",
+          "baseType": "Gold Ring",
+          "ilvl": 82,
+          "frameType": 2,
+          "corrupted": true,
+          "implicitMods": [
+            "+13% to all Elemental Resistances"
+          ],
+          "explicitMods": [
+            "+49% to Fire Resistance",
+            "+42% to Cold Resistance",
+            "Adds 8 to 15 Lightning Damage to Attacks"
+          ]
+        },
+        "listing": {
+          "indexed": "2026-12-14T10:20:18Z",
+          "price": {
+            "type": "~price",
+            "amount": 1,
+            "currency": "divine"
+          },
+          "method": "securable"
+        }
+      },
+      {
+        "id": "unexpected",
+        "item": {
+          "name": "No display",
+          "typeLine": "Gold Ring",
+          "baseType": "Gold Ring",
+          "ilvl": 82,
+          "frameType": 2
+        },
+        "listing": {
+          "indexed": "2026-12-14T10:20:18Z",
+          "price": {
+            "type": "~price",
+            "amount": 1,
+            "currency": "chaos"
+          },
+          "method": "securable"
+        }
+      },
+      {
+        "id": "row07",
+        "item": {
+          "typeLine": "Gold Ring"
+        }
+      }
+    ]
+  },
+  "page2": {
+    "result": [
+      {
+        "id": "row12",
+        "item": {
+          "name": "Woe Grasp",
+          "typeLine": "Gold Ring",
+          "baseType": "Gold Ring",
+          "ilvl": 82,
+          "frameType": 2,
+          "explicitMods": [
+            "+44% to Fire Resistance",
+            "+48% to Lightning Resistance"
+          ]
+        },
+        "listing": {
+          "indexed": "2026-12-14T10:20:18Z",
+          "price": {
+            "type": "~price",
+            "amount": 2,
+            "currency": "divine"
+          },
+          "method": "securable"
+        }
+      },
+      {
+        "id": "row11",
+        "item": {
+          "name": "Haunted Knot",
+          "typeLine": "Gold Ring",
+          "baseType": "Gold Ring",
+          "ilvl": 82,
+          "frameType": 2,
+          "fracturedMods": [
+            "+44% to Lightning Resistance"
+          ],
+          "explicitMods": [
+            "+53% to Cold Resistance",
+            "+84 to maximum Life",
+            "+27 to Strength"
+          ]
+        },
+        "listing": {
+          "indexed": "2026-12-14T10:20:18Z",
+          "price": {
+            "type": "~price",
+            "amount": 95,
+            "currency": "chaos"
+          },
+          "method": "securable"
+        }
+      }
+    ]
+  }
+}

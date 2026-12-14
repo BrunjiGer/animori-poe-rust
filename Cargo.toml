@@ -1,0 +1,7 @@
+[workspace]
+members = ["animori-market", "animori-desktop", "animori-filter"]
+resolver = "3"
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"
