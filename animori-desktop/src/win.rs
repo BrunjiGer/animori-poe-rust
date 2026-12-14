@@ -1639,7 +1639,7 @@ impl App {
                     Some(Label {
                         box_: c.rect,
                         caption: match c.name.as_deref() {
-                                                        Some(n) => {
+                            Some(n) => {
                                 if let Some((q, true)) = eligible.ritual_quote(n, now) {
                                     if !self.meets_price_floor(q.value) { return None; }
                                     let value = self.book.format(q.value, &self.settings.price_unit);

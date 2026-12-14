@@ -294,7 +294,7 @@ impl App {
                 String::from("RITUAL"),
                 s.found
                     .iter()
-                                        .map(|n| {
+                    .map(|n| {
                         let mut row = make(n.clone(), None);
                         if let Some((q, true)) = book.ritual_quote(n, now) {
                             row.name = format!("{n} (base estimate)");
@@ -305,7 +305,7 @@ impl App {
                     })
                     .collect::<Vec<_>>(),
                 if s.placement.is_some() {
-                    "Ritual · unit prices, no Tribute estimate."
+                    "Ritual: unit prices; unique prices are ordinary base estimates."
                 } else if !s.found.is_empty() {
                     "Only part of the Ritual grid could be verified. Confirmed rewards below; no on-screen labels."
                 } else {
@@ -316,7 +316,7 @@ impl App {
                 format!("{} STASH", s.tab.to_ascii_uppercase()),
                 s.names
                     .iter()
-                                        .map(|n| make(n.clone(), None))
+                    .map(|n| make(n.clone(), None))
                     .collect::<Vec<_>>(),
                 "Stash · unit prices; no inferred stack size.",
             ),
