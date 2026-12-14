@@ -683,6 +683,10 @@ impl App {
         }
         market::query_with_options(&item,&fs,self.exact_base,self.listing_options())
     }
+    fn current_trade_link(&self) -> Result<String, String> {
+        // Previewing a listing does not mutate the search criteria.
+        unsafe { self.current_query() }.and_then(|q| market::link(self.settings.league(), &q))
+    }
     unsafe fn command(&mut self, id: i32, notice: usize) {
         if matches!(self.mode,Mode::Price)
             && [price_view::MINIMUM,price_view::MAXIMUM].contains(&id)
@@ -864,10 +868,7 @@ impl App {
                     },
                 BOPEN if self.fixture || std::env::var_os("ANIMORI_SOURCE_FIXTURES").is_some_and(|v|v=="1") =>
                     self.status("Fixtures never open an external browser."),
-                BOPEN => match self
-                    .current_query()
-                    .and_then(|q| market::link(self.settings.league(), &q))
-                {
+                BOPEN => match self.current_trade_link() {
                     Ok(url) => {
                         let result = ShellExecuteW(
                             self.root,
@@ -2667,7 +2668,7 @@ fn run_inner(
                         if matches!(scene,"rare-compact"|"rare-wheel"){app.price_escape();}
                     }
                     "price-blocked" => {
-                        app.status("Official trade refused direct listings. Advanced has the official trade link.");
+                        app.status("Official trade refused direct listings. Use Open trade site below.");
                         show(app.c.no_offers,"Official trade refused direct listings.");
                     }
                     "weapon" | "price-empty" | "unique" | "tray-ink" => (),

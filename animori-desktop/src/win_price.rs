@@ -354,11 +354,13 @@ impl App {
             BCHECK,
             20,
             568,
-            221,
+            157,
         );
-        self.place(search, 20, 568, 221, 31);
-        self.c.more = self.btn("Next page", MORE_OFFERS, 245, 568, 176);
-        self.place(self.c.more, 245, 568, 176, 31);
+        self.place(search, 20, 568, 157, 31);
+        self.c.more = self.btn("Next page", MORE_OFFERS, 184, 568, 94);
+        self.place(self.c.more, 184, 568, 94, 31);
+        let trade = self.btn("Open trade site", BOPEN, 285, 568, 136);
+        self.place(trade, 285, 568, 136, 31);
         self.btn("Advanced", PRICE_ADVANCED, 315, 0, 106);
         self.c.advanced_heading = self.label("ADVANCED FILTERS", 20, 0, 250, 23);
         self.c.age_caption = self.label("Listed within", 20, 0, 100, 24);
@@ -379,7 +381,6 @@ impl App {
         self.place(sellers, 240, 0, 180, 26);
         let mode = self.btn(self.item_preset_text(), ITEM_PRESET, 20, 0, 195);
         EnableWindow(mode, self.can_relax_base() as i32);
-        self.btn("Official trade", BOPEN, 20, 0, 145);
         for (id, _, label) in CONDITIONS {
             let h = self.btn(label, id, 20, 0, 125);
             EnableWindow(h, self.condition_index(id).is_some() as i32);
@@ -743,7 +744,6 @@ impl App {
                 196,
                 26,
             ),
-            (GetDlgItem(self.root, BOPEN), 235, l.table + 72, 186, 26),
             (
                 GetDlgItem(self.root, CORRUPTION),
                 20,
@@ -1033,7 +1033,6 @@ impl App {
             GetDlgItem(self.root, PRESET_CLEAR),
             GetDlgItem(self.root, RESET_PRICE),
             GetDlgItem(self.root, SHOW_DETAILS),
-            GetDlgItem(self.root, BOPEN),
             GetDlgItem(self.root, CORRUPTION),
             GetDlgItem(self.root, IDENTIFICATION),
             GetDlgItem(self.root, MIRRORING),
@@ -1047,6 +1046,16 @@ impl App {
             visible_style(self.c.currency) && visible_style(self.c.purchase),
             "Primary market controls must stay in view"
         );
+        let trade = GetDlgItem(self.root, BOPEN);
+        ensure!(inside(trade) && visible_style(trade) && IsWindowEnabled(trade) != 0
+            && window_text(trade) == "Open trade site",
+            "The official trade action must be available on the primary footer");
+        let search = crate::window_surface::root_rect(GetDlgItem(self.root, BCHECK)).context("search action")?;
+        let page = crate::window_surface::root_rect(self.c.more).context("page action")?;
+        let open = crate::window_surface::root_rect(trade).context("official trade action")?;
+        ensure!(search.top == page.top && page.top == open.top &&
+            search.right < page.left && page.right < open.left,
+            "Search, paging and official trade buttons must not overlap");
         if self.price_advanced {
             ensure!(
                 !visible_style(self.c.table) && !visible_style(self.c.details),
@@ -1645,6 +1654,7 @@ impl App {
             Ok(r)
         };
         let before = bounds(1)?;
+        let trade_before = self.current_trade_link().map_err(anyhow::Error::msg)?;
         // Click an actual row (including its eye) through the production
         // subclass, without generating input on the user's desktop.
         let click = |i| -> anyhow::Result<()> {
@@ -1660,6 +1670,11 @@ impl App {
         anyhow::ensure!(
             self.full_offer == Some(0) && window_text(self.c.details).contains("Anoint: Example")
         );
+        let trade = GetDlgItem(self.root, BOPEN);
+        anyhow::ensure!(GetWindowLongW(trade, GWL_STYLE) as u32 & WS_VISIBLE != 0
+            && IsWindowEnabled(trade) != 0
+            && trade_before == self.current_trade_link().map_err(anyhow::Error::msg)?,
+            "Listing detail lost or changed the official trade link");
         for _ in 0..3 {
             SendMessageW(
                 self.c.details,
