@@ -440,9 +440,11 @@ impl App {
         );
         self.btn("Save settings", BSAVE, 812, 568, 151);
         if self.advanced {
-            self.c.c = self.check(1041, self.settings.anonymous_listings, 42, 621);
-            self.label("Experimental live offers", 67, 621, 208, 25);
-            self.btn("Refresh poe.ninja", BREFRESH, 357, 612, 152);
+            self.btn("Refresh poe.ninja", BREFRESH, 42, 612, 152);
+            if !self.fixture && crate::public_release::installed_launcher().is_some() {
+                self.btn("Check for updates", UPDATE_PUBLIC, 222, 612, 162);
+                self.btn("Restore prior version", ROLLBACK_PUBLIC, 410, 612, 172);
+            }
         }
         self.label(
             "Native preview · signed GitHub updates not enabled",

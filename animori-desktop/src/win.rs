@@ -48,6 +48,8 @@ const UI_MODE: i32 = 104;
 const BSAVE: i32 = 105;
 const BADD: i32 = 106;
 const BREFRESH: i32 = 107;
+const UPDATE_PUBLIC: i32 = 289;
+const ROLLBACK_PUBLIC: i32 = 290;
 const BQUIT: i32 = 108;
 const LIST: i32 = 109;
 const BTN_MODE: i32 = 111;
@@ -799,6 +801,16 @@ impl App {
                         self.status("Settings could not be saved.");
                     }
                 }
+                UPDATE_PUBLIC | ROLLBACK_PUBLIC if !self.fixture => {
+                    use std::os::windows::process::CommandExt;
+                    if let Some(exe)=crate::public_release::installed_launcher() {
+                        let arg=if id==UPDATE_PUBLIC {"--check-updates"} else {"--rollback"};
+                        match std::process::Command::new(exe).arg(arg).creation_flags(0x08000000).spawn(){
+                            Ok(_) => self.status("Opened Animori Poe's updater."),
+                            Err(_) => self.status("Could not open the verified public launcher."),
+                        }
+                    }
+                },
                 STARTUP_TOGGLE if !self.fixture && !self.c.startup.is_null() => {
                     match crate::install::startup_configured()
                         .and_then(|old| crate::install::set_startup(!old).map(|_| !old))
@@ -2355,7 +2367,7 @@ fn run_inner(
         let name = if harness {
             format!("Local\\AnimoriPoe.Fixture-{}", std::process::id())
         } else {
-            "Local\\AnimoriPoe.SourcePreview".into()
+            if option_env!("ANIMORI_RELEASE_TAG").is_some() {"Local\\AnimoriPoe.Public".into()} else {"Local\\AnimoriPoe.SourcePreview".into()}
         };
         let mutex = CreateMutexW(null(), 0, w(&name).as_ptr());
         if mutex.is_null() {

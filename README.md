@@ -27,3 +27,5 @@ Do not commit local data. Only supply files that you are authorized to use; the 
 - The normal desktop's manually requested economy estimates use poe.ninja, distinct from official trade. The verification suite uses invented price and listing samples and does not need an account.
 
 See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The compact checklist and query behavior were independently adapted from [Exiled Exchange 2](https://github.com/Kvan7/Exiled-Exchange-2) v1.0.101; no EE2 code, catalog, or artwork copied. This is not a claim of full parity with EE2. This product is not affiliated with or endorsed by Grinding Gear Games. Grinding Gear Games retains rights to Path of Exile and its art and data.
+
+Public Windows installation and update instructions: [RELEASE.md](RELEASE.md)

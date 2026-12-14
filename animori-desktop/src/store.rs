@@ -196,7 +196,7 @@ impl Store {
         let local = std::env::var_os("LOCALAPPDATA")
             .ok_or_else(|| io::Error::other("LOCALAPPDATA not set"))?;
         Ok(Self {
-            dir: PathBuf::from(local).join("AnimoriPoe-SourcePreview"),
+            dir: PathBuf::from(local).join(if option_env!("ANIMORI_RELEASE_TAG").is_some() {"AnimoriPoe"} else {"AnimoriPoe-SourcePreview"}),
         })
     }
     pub fn data_dir(&self) -> &Path {

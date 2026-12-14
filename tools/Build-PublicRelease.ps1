@@ -1,0 +1,46 @@
+
+param(
+  [ValidatePattern('^v1\.9\.0-preview\.[1-9][0-9]{0,8}$')][string] $Tag = 'v1.9.0-preview.22',
+  [Parameter(Mandatory)][string] $Output,
+  [switch] $Offline
+)
+$ErrorActionPreference = 'Stop'
+Push-Location -LiteralPath (Split-Path $PSScriptRoot)
+$original = @{}
+foreach ($n in @('ANIMORI_RELEASE_TAG','ANIMORI_SETUP_EMBED','ANIMORI_EMBED_SHA256')) {
+  $original[$n] = [Environment]::GetEnvironmentVariable($n, 'Process')
+}
+try {
+  if (Test-Path -LiteralPath $Output) { throw "Choose a new empty release output directory." }
+  $out = (New-Item -ItemType Directory -Path $Output).FullName
+  $rust = @('--locked','--release','--package','animori-desktop')
+  $targetTriple = 'x86_64-pc-windows-msvc'
+  $rust += @('--target',$targetTriple)
+  if ($Offline) { $rust += '--offline' }
+  $targetRoot = if ($env:CARGO_TARGET_DIR) {[IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, (Get-Location).Path)} else {(Join-Path (Get-Location) 'target')}
+  $target = Join-Path $targetRoot "$targetTriple/release"
+  $env:ANIMORI_RELEASE_TAG = $Tag
+  Remove-Item Env:ANIMORI_SETUP_EMBED,Env:ANIMORI_EMBED_SHA256 -ErrorAction SilentlyContinue
+  & cargo build @rust --bin animori-desktop
+  if ($LASTEXITCODE) { throw "Application build failed." }
+  $app = Join-Path $out 'AnimoriPoe-App-win-x64.exe'
+  Copy-Item -LiteralPath (Join-Path $target 'animori-desktop.exe') -Destination $app
+  $env:ANIMORI_SETUP_EMBED = $app
+  $env:ANIMORI_EMBED_SHA256 = (Get-FileHash -LiteralPath $app).Hash.ToLowerInvariant()
+  $health = Start-Process -FilePath $app -ArgumentList '--distribution-health',$Tag -Wait -PassThru -WindowStyle Hidden
+  if ($health.ExitCode -ne 0) { throw "App health-entrypoint check failed." }
+  & cargo build @rust --bin animori-setup --no-default-features
+  if ($LASTEXITCODE) { throw "Installer build failed." }
+  $setup = Join-Path $out 'AnimoriPoe-Setup-win-x64.exe'
+  Copy-Item -LiteralPath (Join-Path $target 'animori-setup.exe') -Destination $setup
+  (Get-FileHash -LiteralPath $setup,$app | ForEach-Object {"$($_.Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($_.Path))"}) |
+    Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+  Get-ChildItem -LiteralPath $out | Select-Object Name,Length
+  Get-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt')
+} finally {
+  foreach ($n in $original.Keys) {
+    if ($null -eq $original[$n]) { Remove-Item -LiteralPath ('Env:'+$n) -ErrorAction SilentlyContinue }
+    else { [Environment]::SetEnvironmentVariable($n, $original[$n], 'Process') }
+  }
+  Pop-Location
+}

@@ -11,6 +11,7 @@ mod parsed_card;
 mod price_flow;
 mod price_ui;
 mod prices;
+mod public_release;
 mod ritual;
 mod ritual_model;
 mod ritual_proof;
@@ -41,6 +42,30 @@ fn main() {
     }
     let result = match args.first().map(String::as_str) {
         Some("--selftest") => selftest(),
+        Some("--release-channel-health") if args.len()==2 => (|| -> Result<(),String>{
+            let baseline=public_release::revision(&args[1]).ok_or("Invalid preview tag.")?;
+            if let Some(x)=public_release::check_after(baseline).map_err(|e|e.to_string())? {
+                println!("Newer immutable preview: {}; bytes {}; sha256:{}",
+                    x.payload.tag,x.payload.size,x.payload.sha256);
+            } else {
+                println!("No newer compatible public preview after {}.",args[1]);
+            }
+            Ok(())
+        })(),
+        Some("--distribution-health") if args.len()==2 => {
+            if option_env!("ANIMORI_RELEASE_TAG")==Some(args[1].as_str()) && public_release::revision(&args[1]).is_some() {
+                Ok(())
+            } else {
+                Err("This executable does not match that public release version.".into())
+            }
+        },
+        Some("--public-run") if args.len()==1 => {
+            let enrolled=public_release::home().ok().zip(std::env::current_exe().ok())
+                .zip(option_env!("ANIMORI_RELEASE_TAG"))
+                .is_some_and(|((root,exe),tag)| public_release::verify_running(&root,&exe,tag));
+            if enrolled {win::run(None,false,true,None)}
+            else {Err("Start the public preview from its verified installed launcher.".into())}
+        },
         Some("--package-health") => install::package_health().map_err(|e| e.to_string()),
         Some("--apply-package") if args.len() == 4 => install::apply(
             std::path::Path::new(&args[1]),
