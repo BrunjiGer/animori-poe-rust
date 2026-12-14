@@ -12,3 +12,27 @@ Maintainers: build from a clean checkout using the MSVC x64 target and `pwsh -No
 
 
 After publication maintainers may invoke the asset directly with `--release-channel-health v1.9.0-preview.22` to expect no newer release, or `--release-channel-health v1.9.0-preview.21` to verify the new release's immutable metadata and reported digest. This mode performs a read-only GitHub metadata check; it writes no settings, installs no code, starts no app windows, and never downloads the payload.
+
+## Official Animori Sound Pack
+
+The separate sound-pack channel uses immutable GitHub releases tagged
+`animori-sound-pack-v1`, `animori-sound-pack-v2`, and so on, each with exactly one
+`Animori-Sound-Pack.json.gz` asset. It is independent of the app release sequence.
+
+From this source checkout, run:
+```
+cargo run --locked -p animori-desktop -- --build-official-filter-pack Ckaiba.filter ApprovedAudio NOTICE.txt Animori-Sound-Pack.json.gz
+```
+Use the desired exported PoE 2 filter, a directory of MP3s approved for **public
+redistribution**, and a notice containing the filter's required attribution and
+any audio notices. Only sounds referenced by the filter are included. Check that
+all required third-party notices are present before publication. Do not upload an
+entire account cache, a sound library, or the user's credentials. The command
+only creates the asset; a GitHub repository maintainer publishes it manually.
+
+In Animori, open **Animori Sound Pack / Download filter + sounds**. The app
+checks GitHub release metadata and the asset SHA-256, then installs
+**Animori Sound Pack - Official** in the PoE 2 Documents folder. Select it in
+**Options / Game / Item Filter** and reload it after a download. The same button
+checks for newer pack versions. Downloads leave unrelated filters and personalized
+outputs untouched. Nothing runs in the background and no account is needed.

@@ -12,6 +12,7 @@ mod price_flow;
 mod price_ui;
 mod prices;
 mod public_release;
+mod official_filter;
 mod ritual;
 mod ritual_model;
 mod ritual_proof;
@@ -98,6 +99,12 @@ fn main() {
                 scan.files.len(), scan.inaccessible, scan.links, scan.rejected_cache, scan.limited);
             Ok(())
         })(),
+        Some("--build-official-filter-pack") if args.len()==5 => {
+            let p=args[1..].iter().map(PathBuf::from).collect::<Vec<_>>();
+            official_filter::build_pack(&p[0], &p[1], &p[2], &p[3])
+                .map(|sounds| println!("Validated pack with {sounds} sounds. Nothing was uploaded."))
+                .map_err(|e| format!("{e:#}"))
+        }
         Some("--labels-selftest") => overlay::smoke(),
         Some("--ritual-proof") if args.len() == 4 => {
             let paths: Vec<_> = args[1..].iter().map(PathBuf::from).collect();

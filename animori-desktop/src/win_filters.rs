@@ -102,6 +102,8 @@ unsafe fn folder_dialog(owner: HWND, caption: &str, fixture: Option<&Path>) -> O
 pub(super) const F_SOURCE: i32 = 3001;
 const F_BROWSE: i32 = 3005;
 const F_FOLDER: i32 = 3006;
+const F_DOWNLOAD: i32 = 3009;
+pub(super) const F_PACK_RESULT: u32 = WM_APP + 42;
 pub(super) const F_SOURCES: i32 = 3008;
 pub(super) const F_PICK_SOURCE: u32 = WM_APP + 39;
 pub(super) const F_SOURCE_RESULT: u32 = WM_APP + 41;
@@ -133,6 +135,8 @@ pub(super) struct FiltersUi {
     source_open: bool,
     source_job: Option<SourceJob>,
     source_directory: Option<PathBuf>,
+    download: HWND,
+    pack_job: Option<mpsc::Receiver<Result<(u32, PathBuf), String>>>,
     source_fixture_dir: Option<tempfile::TempDir>,
     rows_hwnd: HWND,
     note: HWND,
@@ -326,7 +330,7 @@ unsafe fn stroke(dc: HDC, points: &[POINT], color: u32, width: i32) {
 pub(super) unsafe fn editorial_button(d: &DRAWITEMSTRUCT, font: HFONT, id: i32) -> bool {
     if !theme::filter_mode()
         || ![
-            F_NAV, F_UPDATE, F_SOURCE, F_BROWSE, F_FOLDER, F_PREV, F_NEXT, UI_MODE, BTN_MODE,
+            F_NAV, F_UPDATE, F_SOURCE, F_BROWSE, F_FOLDER, F_DOWNLOAD, F_PREV, F_NEXT, UI_MODE, BTN_MODE,
             BSETTINGS, BMIN, BCLOSE,
         ]
         .contains(&id)
@@ -338,7 +342,7 @@ pub(super) unsafe fn editorial_button(d: &DRAWITEMSTRUCT, font: HFONT, id: i32) 
     let hot = theme::is_hot(d.hwndItem);
     let pressed = d.itemState & ODS_SELECTED != 0;
     let tiny = id == F_PREV || id == F_NEXT;
-    let on_paper = [F_UPDATE, F_SOURCE, F_BROWSE, F_FOLDER].contains(&id);
+    let on_paper = [F_UPDATE, F_SOURCE, F_BROWSE, F_FOLDER, F_DOWNLOAD].contains(&id);
     let background = if on_paper {
         CREAM
     } else if tiny {
@@ -617,7 +621,9 @@ impl App {
             self.sp(ROW_H) as isize,
         );
         self.filter_ui.note = self.label("", 80, 272, 808, 52);
-        self.filter_ui.source = self.btn("Choose filter", F_SOURCE, 69, 478, 351);
+        self.filter_ui.source = self.btn("Choose filter", F_SOURCE, 69, 478, 178);
+        self.filter_ui.download = self.btn("Download filter + sounds", F_DOWNLOAD, 253, 478, 167);
+        EnableWindow(self.filter_ui.download, self.filter_ui.pack_job.is_none() as i32);
         self.btn("Browse…", F_BROWSE, 426, 478, 81);
         self.btn("Folder…", F_FOLDER, 510, 478, 77);
         self.filter_ui.counter = self.label("", 603, 484, 62, 24);
@@ -1397,6 +1403,64 @@ impl App {
         Ok(())
     }
 
+    unsafe fn begin_official_filter(&mut self) -> Result<()> {
+        if self.filter_ui.pack_job.is_some() { return Ok(()); }
+        if self.fixture {
+            let Some(test) = self.filter_ui.test.as_ref() else { return Ok(()); };
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(crate::official_filter::fixture_install(&test.folder).map_err(|e|e.to_string()));
+            self.filter_ui.pack_job = Some(rx);
+            self.read_official_filter();
+            return Ok(());
+        }
+        let configured = self.filter_ui.work.as_ref().and_then(|ws| ws.source_folder().ok().flatten())
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Path of Exile 2")));
+        let folder = configured
+            .or_else(|| documents_filter_folder().filter(|p| p.is_dir()))
+            .or_else(|| folder_dialog(self.root, "Select your Path of Exile 2 Documents folder", None));
+        let Some(folder) = folder else { return Ok(()); };
+        ensure!(folder.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Path of Exile 2")),
+            "Choose the main Path of Exile 2 Documents folder, not a subfolder.");
+        let (tx, rx) = mpsc::channel();
+        let hwnd = self.root as isize;
+        std::thread::Builder::new().name("official-filter-download".into()).spawn(move || {
+            let result = crate::official_filter::fetch_install(&folder).map_err(|e|format!("{e:#}"));
+            if tx.send(result).is_ok() {
+                unsafe { PostMessageW(hwnd as HWND, F_PACK_RESULT, 0, 0); }
+            }
+        })?;
+        self.filter_ui.pack_job = Some(rx);
+        EnableWindow(self.filter_ui.download, 0);
+        self.filter_status("Downloading the official filter and sounds from GitHub...");
+        Ok(())
+    }
+
+    pub(super) unsafe fn read_official_filter(&mut self) {
+        let Some(job) = &self.filter_ui.pack_job else { return; };
+        let answer = match job.try_recv() {
+            Ok(answer) => answer,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Filter download ended unexpectedly.".into()),
+        };
+        self.filter_ui.pack_job = None;
+        let status = match answer {
+            Ok((v, path)) => {
+                if let Ok(input) = Input::local(&path) {
+                    if let Some(ws) = self.filter_ui.work.as_mut() {
+                        if ws.remember_source(&input).is_ok() { self.filter_ui.const_sample = Some(input); }
+                    }
+                }
+                format!("Installed v{v}. In PoE 2, choose Animori Sound Pack - Official.")
+            }
+            Err(error) => error,
+        };
+        self.filter_ui.status = status;
+        if matches!(self.mode, Mode::Filters) {
+            EnableWindow(self.filter_ui.download, 1);
+            self.refresh_filter_rows(false);
+        }
+    }
+
     pub(super) unsafe fn filter_command(&mut self, id: i32) {
         match id {
             UI_MODE => {
@@ -1461,6 +1525,10 @@ impl App {
                     self.filter_status(&format!("{error}"));
                 }
                 return;
+            }
+            F_DOWNLOAD => {
+                self.close_filter_sources(false);
+                self.begin_official_filter()
             }
             F_UPDATE => {
                 self.close_filter_sources(false);
@@ -1942,6 +2010,15 @@ impl App {
                 && window_text(self.filter_ui.note).contains("No explicit"),
             "Plain filter incorrectly invents tiers"
         );
+        let path = dest.join("Animori Sound Pack - Official.filter");
+        ensure!(window_text(self.filter_ui.download) == "Download filter + sounds", "Download button unavailable");
+        self.command(F_DOWNLOAD, BN_CLICKED as usize);
+        ensure!(path.is_file()
+            && dest.join("AnimoriOfficialSounds/v1/demo.mp3").is_file()
+            && fs::read_to_string(&path)?.contains("AnimoriOfficialSounds/v1/demo.mp3")
+            && self.filter_ui.rows.len() == 1
+            && self.filter_ui.status.contains("Installed v1"), "Official download UI fixture failed: {}",self.filter_ui.status);
+        ensure!(fs::read(&installed)? == before && fs::read(&hello)? == b"untouched", "Official pack changed local outputs");
         self.filter_ui.test = None;
         Ok(())
     }

@@ -66,7 +66,7 @@ pub fn revision(tag: &str) -> Option<u32> {
     let v = n.parse::<u32>().ok()?;
     (v > 0 && v.to_string() == n).then_some(v)
 }
-fn hash(b: &[u8]) -> String {
+pub(crate) fn hash(b: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut s = String::with_capacity(64);
     for &x in digest(&SHA256, b).as_ref() {
@@ -155,7 +155,7 @@ pub fn revision_available(meta: &[u8], highest: u32) -> Result<Option<Update>> {
     ensure!(valid(&p), "Invalid release size or digest.");
     Ok(Some(Update { payload: p, url }))
 }
-fn cdn(s: &str) -> Result<Url> {
+pub(crate) fn cdn(s: &str) -> Result<Url> {
     let u = Url::parse(s).context("Invalid GitHub download redirect.")?;
     ensure!(
         u.scheme() == "https"
@@ -171,7 +171,7 @@ fn cdn(s: &str) -> Result<Url> {
     );
     Ok(u)
 }
-fn http() -> Result<Client> {
+pub(crate) fn http() -> Result<Client> {
     Ok(Client::builder()
         .https_only(true)
         .redirect(Policy::none())
@@ -181,7 +181,7 @@ fn http() -> Result<Client> {
         .user_agent("AnimoriPoe-Public-Updater/1.9")
         .build()?)
 }
-fn bounded(mut data: impl Read, max: usize) -> Result<Vec<u8>> {
+pub(crate) fn bounded(mut data: impl Read, max: usize) -> Result<Vec<u8>> {
     let mut b = Vec::new();
     data.by_ref().take((max + 1) as u64).read_to_end(&mut b)?;
     ensure!(b.len() <= max, "Response exceeds the expected size.");
