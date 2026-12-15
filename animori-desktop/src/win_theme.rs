@@ -22,6 +22,7 @@ struct Palette {
     table: HWND,
     farm_time: HWND,
     price_paper: [HWND; 2],
+    price_modifiable: bool,
     flap_labels: [HWND; 3],
     flap_min: [HWND; 2],
 }
@@ -33,6 +34,7 @@ impl Palette {
         table: null_mut(),
         farm_time: null_mut(),
         price_paper: [null_mut();2],
+        price_modifiable: false,
         flap_labels: [null_mut();3],
         flap_min: [null_mut();2],
     };
@@ -49,6 +51,7 @@ impl App {
                 table: self.c.table,
                 farm_time: self.c.farm_time,
                 price_paper: [self.c.no_offers,self.c.preview_name],
+                price_modifiable: matches!(self.mode,Mode::Price) && self.condition_on(),
                 flap_labels: [self.c.range_caption,self.c.range_min_label,self.c.range_max_label],
                 flap_min:[self.c.range_min, self.c.range_min_label],
             })
@@ -83,12 +86,10 @@ fn accents(state: Palette, p: POINT, id: HWND, field: bool) -> (u32, u32) {
         {
             (INK, if field { FILL } else { PAPER })
         }
-        Mode::Price if id==state.details || id==state.table => (INK,crate::compact_price::PAPER),
-        Mode::Price if state.price_paper.contains(&id) => (INK,crate::compact_price::PAPER),
-        Mode::Price if state.flap_min.contains(&id) => (IVORY,crate::compact_price::RED),
-        Mode::Price if state.flap_labels.contains(&id) => (IVORY,crate::compact_price::FLAP_RED),
-        Mode::Price if field =>(IVORY,DARK),
-        Mode::Price => (0xcab9a5,crate::compact_price::NIGHT),
+        Mode::Price if id==state.details || id==state.table || state.price_paper.contains(&id) => (0x231b18, crate::compact_price::PAPER),
+        Mode::Price if state.flap_min.contains(&id) || state.flap_labels.contains(&id) => (0xd2c7b6,0x171614),
+        Mode::Price if field =>(0xd2c7b6,crate::compact_price::PANEL),
+        Mode::Price => (0xafa58e,crate::compact_price::NIGHT),
         Mode::Farm if id == state.farm_time => (IVORY, 0xb92025),
         Mode::Farm if id == state.table => (INK, 0xe8d9c3),
         Mode::Farm if field => (IVORY, DARK),
@@ -143,7 +144,8 @@ pub(super) unsafe fn paint_message(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let child = lp as HWND;
             let p = region(h, child);
             let field = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
-            let (fg, bg) = accents(LIVE.with(Cell::get), p, child, field);
+            let (fg,bg)=if rail::id_in_rail(GetDlgCtrlID(child)) { rail::rail_colors(child) }
+            else { accents(LIVE.with(Cell::get), p, child, field) };
             Some(desk::brush(wp as HDC, fg, bg))
         }
         WM_SHOWWINDOW if wp != 0 => {
@@ -247,7 +249,7 @@ unsafe fn border(h: HWND) {
     let mut r: RECT = std::mem::zeroed();
     GetWindowRect(h, &mut r);
     let (w, ht) = (r.right - r.left, r.bottom - r.top);
-    let color = if GetFocus() == h { CARMINE } else if GetDlgCtrlID(h)==price_view::MINIMUM { crate::compact_price::RED } else { 0x9f8d7e };
+    let color = if LIVE.with(|p| matches!(p.get().mode,Mode::Price)) { if GetFocus()==h {0x9b8857} else {0x464338} } else if GetFocus() == h { CARMINE } else { 0x9f8d7e };
     for rect in [
         RECT {
             left: 0,
@@ -286,7 +288,7 @@ unsafe extern "system" fn control_proc(
     id: usize,
     kind: usize,
 ) -> LRESULT {
-    let price_combo = kind == 4 && [price_view::CURRENCY,price_view::PURCHASE,price_view::LISTED]
+    let price_combo = kind == 4 && [price_view::CURRENCY,price_view::PURCHASE,price_view::LISTED,price_view::CULTIVATED]
         .contains(&GetDlgCtrlID(h));
     if price_combo {
         match msg {
@@ -399,6 +401,28 @@ unsafe extern "system" fn offer_scroll_proc(
     if msg == WM_NCDESTROY {
         RemoveWindowSubclass(h, Some(offer_scroll_proc), id);
     }
+    if GetDlgCtrlID(h)==price_ui::OFFER_ID && LIVE.with(|p|matches!(p.get().mode,Mode::Price)) {
+        match msg {
+            WM_PAINT => {
+                let mut ps:PAINTSTRUCT=std::mem::zeroed();
+                let dc=BeginPaint(h,&mut ps);
+                if !dc.is_null(){paint_offer_viewport(h,dc);}
+                EndPaint(h,&ps);
+                return 0;
+            },
+            WM_PRINT | WM_PRINTCLIENT => {
+                if wp!=0 {paint_offer_viewport(h,wp as HDC);}
+                return 0;
+            },
+            WM_ERASEBKGND => {
+                let mut r:RECT=std::mem::zeroed();
+                GetClientRect(h,&mut r);
+                price_ui::fill(wp as HDC,r,crate::compact_price::PAPER);
+                return 1;
+            },
+            _=>{},
+        }
+    }
     if msg == WM_MOUSEWHEEL {
         let n = SendMessageW(h, LB_GETCOUNT, 0, 0);
         if n > 0 {
@@ -410,10 +434,43 @@ unsafe extern "system" fn offer_scroll_proc(
                 (t - direction * 2).clamp(0, n - 1) as usize,
                 0,
             );
+            InvalidateRect(GetParent(h),null(),0);
         }
         return 0;
     }
     DefSubclassProc(h, msg, wp, lp)
+}
+
+/// Keep the native ListBox input, scroll, selection and accessibility;
+/// paint using its real row rectangles instead of Windows' partial repaint
+/// path, which left the last visible offer blank at some scales.
+unsafe fn paint_offer_viewport(h:HWND,dc:HDC) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    let mut client:RECT=std::mem::zeroed();
+    if GetClientRect(h,&mut client)==0{return;}
+    price_ui::fill(dc,client,crate::compact_price::PAPER);
+    let old=SaveDC(dc);
+    if old==0 {return;}
+    IntersectClipRect(dc,client.left,client.top,client.right,client.bottom);
+    let count=SendMessageW(h,LB_GETCOUNT,0,0).max(0);
+    let chosen=SendMessageW(h,LB_GETCURSEL,0,0);
+    let top=SendMessageW(h,LB_GETTOPINDEX,0,0).max(0);
+    for index in top..count {
+        let mut r:RECT=std::mem::zeroed();
+        if SendMessageW(h,LB_GETITEMRECT,index as usize,&mut r as *mut _ as LPARAM)==LB_ERR as isize {
+            break;
+        }
+        if r.top>=client.bottom {break;}
+        let selected=if index==chosen{ODS_SELECTED}else{0};
+        let focused=if index==chosen&&GetFocus()==h{ODS_FOCUS}else{0};
+        let row=DRAWITEMSTRUCT{
+            CtlType:ODT_LISTBOX,CtlID:price_ui::OFFER_ID as u32,
+            itemID:index as u32,itemAction:ODA_DRAWENTIRE,itemState:selected|focused,
+            hwndItem:h,hDC:dc,rcItem:r,itemData:0,
+        };
+        SendMessageW(GetParent(h),WM_DRAWITEM,price_ui::OFFER_ID as usize,&row as *const _ as LPARAM);
+    }
+    RestoreDC(dc,old);
 }
 
 pub(super) fn filter_mode() -> bool {
@@ -445,37 +502,63 @@ pub(super) unsafe fn price_editorial_button(d:&DRAWITEMSTRUCT)->bool {
     if !matches!(p.mode,Mode::Price) {return false;}
     let id=d.CtlID as i32;
     let label=window_text(d.hwndItem);
-    let hot=is_hot(d.hwndItem);
-    let enabled=d.itemState & ODS_DISABLED==0;
-    let down=d.itemState & ODS_SELECTED!=0;
-    match id {
-        BCHECK=>price_ui::editorial_button(d,&label,
-            if down{0x8f1b22}else if hot{0xc32e38}else{paper::RED},p.dpi),
-        BCLOSE=>{
-            let mut r=d.rcItem;
-            price_ui::fill(d.hDC,r,if hot{0x38282b}else{paper::NIGHT});
-            r.top-=1;
-            let font=price_ui::editorial_font(price_scale_px(21),FW_NORMAL as i32,"Segoe UI",false);
-            desk::literal(d.hDC,font,&label,r,0xf7e9d0,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-            DeleteObject(font);
-            if d.itemState & ODS_FOCUS!=0 {DrawFocusRect(d.hDC,&r);}
-        }
-        PRESET_CLEAR | SHOW_DETAILS | BOPEN |
-        price_view::FOLD | PRESET_EXACT | PRESET_LOWER | price_view::ALL_MODS | price_view::MODS_UP | price_view::MODS_DOWN | price_view::SELLERS | price_view::ITEM_PRESET | price_view::PIN | price_view::RESET_PRICE | price_view::PRICE_ADVANCED | price_view::CORRUPTION | price_view::IDENTIFICATION | price_view::MIRRORING =>
-            price_ui::quiet_button(d,&label,
-              if [PRESET_EXACT,PRESET_LOWER].contains(&id) {
-                if hot {0x89323a}else{paper::FLAP_RED}
-              }else if id==price_view::PIN {if hot {0x88313a}else{paper::FLAP_RED}}
-                else if id==price_view::PRICE_ADVANCED {if hot {0x3b2a2d}else{0x272023}}
-                else if [PRESET_CLEAR, SHOW_DETAILS, BOPEN, price_view::SELLERS, price_view::ITEM_PRESET,
-                    price_view::RESET_PRICE, price_view::CORRUPTION, price_view::IDENTIFICATION,price_view::MIRRORING].contains(&id) {
-                    if hot {0x432e30}else{0x312629}
-                }else if hot {0x332726}else{paper::NIGHT},p.dpi,id!=price_view::FOLD),
-        MORE_OFFERS | price_view::CLOSE_RANGE => price_ui::button(d,&label,
-            SendMessageW(d.hwndItem,WM_GETFONT,0,0) as HFONT,crest(false,hot,down,enabled)),
-        _=>return false,
+    if id==price_view::CONNECT_ACCOUNT {
+        let text=price_ui::editorial_font(price_scale_px(10).max(1),FW_NORMAL as i32,"Segoe UI",false);
+        let hint=price_ui::editorial_font(price_scale_px(9).max(1),FW_NORMAL as i32,"Segoe UI",false);
+        let r=d.rcItem;
+        price_ui::fill(d.hDC,r,0x141212);
+        let a=RECT{bottom:r.top+price_scale_px(16),..r};
+        let b=RECT{top:a.bottom,..r};
+        let flags=DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS;
+        super::desk::literal(d.hDC,text,"Connect PoE account",a,0xc6b3a4,flags);
+        super::desk::literal(d.hDC,hint,"Not configured",b,0x9c8e88,flags);
+        DeleteObject(text); DeleteObject(hint);
+        return true;
     }
+    let hot=is_hot(d.hwndItem);
+    let (base, text, size, color, angular) = match id {
+        BCLOSE => (0x141212,"×".into(),15,0xc6b3a4,false),
+        price_view::PIN => (0x141212, if label=="Pin" {"⌖".into()}else{"◆".into()},15,0xc6b3a4,false),
+        price_view::PRICE_ADVANCED => (0x141212, "⚙".into(),16,0xc6b3a4,false),
+        BOPEN => (paper::NIGHT,"Open on PoE Trade ↗".into(),12,0xf0e2ce,false),
+        BCHECK => (0x2b2422, if d.rcItem.right>price_scale_px(85) {label}else{"Refresh".into()},11,0xf0e2ce,false),
+        price_view::PROFILE_FIRST..=price_view::PROFILE_LAST if label.starts_with("◈") =>
+            (0xac242a,label,13,0xf5e8d1,true),
+        price_view::PROFILE_FIRST..=price_view::PROFILE_LAST =>
+            (paper::PANEL,label,13,0x231b18,false),
+        price_view::ALL_MODS | price_view::MODS_DOWN | price_view::MODS_UP => (paper::PANEL,label,12,0x674f47,false),
+        price_view::CRITERIA_REVIEW => (paper::PANEL,label,11,0x674f47,false),
+        price_view::CLEAR_ITEM_FILTERS if d.itemState & ODS_DISABLED!=0 => (paper::PANEL,label,11,0x8a796b,false),
+        price_view::CLEAR_ITEM_FILTERS => (paper::PANEL,label,11,0x9c2930,false),
+        price_view::MODIFIABLE => (paper::PANEL,label,12,0x231b18,false),
+        price_view::BASE_SELECT | price_view::PICK_UNIQUE => (paper::PANEL,label,12,0x231b18,false),
+        price_view::RARITY | price_view::BASE_RARITY => (0x2b2422,label,11,0xf0e2ce,false),
+        _ => (0x2b2422,label,11,0xf0e2ce,false),
+    };
+    let font=price_ui::editorial_font(price_scale_px(size).max(1),FW_NORMAL as i32,if size>=15 {"Segoe UI Symbol"}else{"Segoe UI"},false);
+    let dc=d.hDC;let r=d.rcItem;
+    let active = angular || (id==price_view::MODIFIABLE && label_from_app());
+    let fill = if hot && base != paper::PANEL {0x50302e} else if hot{0xe5d3b9}else{base};
+    price_ui::fill(dc,r,if active {paper::PANEL}else{fill});
+    if active {
+        let dx=price_scale_px(5);
+        price_ui::polygon(dc,&[(r.left+dx,r.top),(r.right,r.top),(r.right-dx,r.bottom),(r.left,r.bottom)],if angular{0xac242a}else{0x712126});
+    }
+    if matches!(id,BCHECK|price_view::PROFILE_FIRST..=price_view::PROFILE_LAST) && !active {
+        let pen=CreatePen(PS_SOLID,1,price_ui::rgb(if base==paper::PANEL{0xbca998}else{0x655752}));
+        let old=SelectObject(dc,pen);
+        let brush=SelectObject(dc,GetStockObject(NULL_BRUSH));
+        Rectangle(dc,r.left,r.top,r.right,r.bottom);
+        SelectObject(dc,brush);SelectObject(dc,old);DeleteObject(pen);
+    }
+    let foreground=if active{0xf5e8d1}else{color};
+    super::desk::literal(dc,font,&text,r,foreground,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+    if d.itemState & ODS_FOCUS !=0 {DrawFocusRect(dc,&r);}
+    DeleteObject(font);
     true
+}
+fn label_from_app()->bool {
+    LIVE.with(|p|p.get().price_modifiable)
 }
 
 

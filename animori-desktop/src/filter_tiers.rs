@@ -15,7 +15,72 @@ pub(super) struct TierSound {
     label: String,
 }
 
-fn tier_id(comment: &str) -> Option<String> {
+// Exact metadata emitted in Ckaiba/NeverSink rules. Currency subgroups
+// retain their own sound rows; style tags do not establish identity.
+fn ckaiba_tier(comment: &str) -> Option<String> {
+    let mut kind = None;
+    let mut tier = None;
+    let mut layout = false;
+    let mut style = false;
+    for token in comment.split_whitespace() {
+        if let Some(value) = token.strip_prefix("$type->") {
+            if kind.replace(value).is_some() {
+                return None;
+            }
+        } else if let Some(value) = token.strip_prefix("$tier->") {
+            if tier.replace(value).is_some() {
+                return None;
+            }
+        } else if let Some(value) = token.strip_prefix('%') {
+            if layout
+                || value.is_empty()
+                || value.len() > 16
+                || !value.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return None;
+            }
+            layout = true;
+        } else if let Some(value) = token.strip_prefix('!') {
+            if style
+                || value.is_empty()
+                || value.len() > 40
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return None;
+            }
+            style = true;
+        } else {
+            return None;
+        }
+    }
+    let tier = tier?;
+    let label = match kind? {
+        "unique" | "uniques" if matches!(tier, "t1" | "t2" | "t3" | "t4") => "Unique",
+        kind if matches!(tier, "s" | "a" | "b" | "c" | "d" | "e") => match kind {
+            "currency" => "Currency",
+            "currency->emotions" => "Emotions",
+            "currency->catalysts" => "Catalysts",
+            "currency->essence" => "Essences",
+            "currency->omen" => "Omens",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(format!("{label} {}", tier.to_ascii_uppercase()))
+}
+
+fn has_ckaiba_token(comment: &str) -> bool {
+    comment
+        .split_whitespace()
+        .any(|s| s.starts_with("$type->") || s.starts_with("$tier->"))
+}
+
+pub(super) fn tier_id(comment: &str) -> Option<String> {
+    if has_ckaiba_token(comment) {
+        return ckaiba_tier(comment);
+    }
     let mut words = comment.split_whitespace();
     let first = words.next()?;
     let name = if first.eq_ignore_ascii_case("poe.ninja") {
@@ -59,13 +124,24 @@ fn blocks(text: &str) -> Vec<(String, usize, usize)> {
                     ranges.push((id, start, i));
                 }
                 if k == "Show" {
-                    cur = tier_id(comment)
-                        .or_else(|| pending.take())
-                        .map(|id| (id, i));
+                    let chosen = if has_ckaiba_token(comment) {
+                        // A conflicting or unrecognized authored tag is not an
+                        // invitation to inherit a nearby standalone label.
+                        ckaiba_tier(comment)
+                    } else {
+                        tier_id(comment).or_else(|| pending.take())
+                    };
+                    cur = chosen.map(|id| (id, i));
                 }
                 pending = None;
             }
-            "" if !comment.is_empty() => pending = tier_id(comment),
+            "" if !comment.is_empty() => {
+                pending = if has_ckaiba_token(comment) {
+                    None
+                } else {
+                    tier_id(comment)
+                };
+            }
             "" => {}
             _ => pending = None,
         }
@@ -330,6 +406,90 @@ mod tests {
     use super::*;
     const RULES: &str = "# Hide # tier: Ignore\r\nShow # poe.ninja Unique A\r\n    Rarity Unique\r\n    CustomAlertSoundOptional \"Shared.wav\" 80 # keep\r\n    Continue\r\nShow # poe.ninja Currency A\r\n    CustomAlertSoundOptional \"Shared.wav\" 90\r\nShow # poe.ninja Unique A\r\n    Rarity Rare\r\nShow # $tier->guessed\r\n    PlayAlertSound 5 300\r\n";
     #[test]
+    fn ckaiba_metadata_groups_verified_currency_subtypes_but_not_special_uniques() {
+        for (comment, label) in [
+            ("$type->currency $tier->a !currency_a", "Currency A"),
+            (
+                "%H8 $type->currency->emotions $tier->a !currency_a",
+                "Emotions A",
+            ),
+            ("$type->currency->omen $tier->a !currency_a", "Omens A"),
+            (
+                "$type->currency->catalysts $tier->a !currency_a",
+                "Catalysts A",
+            ),
+            (
+                "$type->currency->essence $tier->a !currency_a",
+                "Essences A",
+            ),
+            ("poe.ninja Currency A", "Currency A"),
+        ] {
+            assert_eq!(tier_id(comment).as_deref(), Some(label));
+        }
+        for kind in ["unique", "uniques"] {
+            assert_eq!(
+                tier_id(&format!("%H8 $type->{kind} $tier->t2 !uniques_a")).as_deref(),
+                Some("Unique T2")
+            );
+        }
+        for comment in [
+            "$tier->a",
+            "$type->currency",
+            "$type->currency->splinter $tier->t1",
+            "$type->currency $tier->t1",
+            "$type->uniques $tier->a",
+            "$type->uniques $tier->t3boss",
+            "$type->uniques $tier->restex",
+            "$type->uniques $tier->hideable",
+            "$type->currency $type->currency $tier->a",
+            "$type->currency $tier->a $tier->a",
+            "$type->currency $tier->a $tier->b",
+            "tier: A $type->currency $tier->a",
+            "$type->currency $tier->a !../secret",
+        ] {
+            assert!(tier_id(comment).is_none(), "{comment}");
+        }
+        let text = "# $type->currency $tier->a\nShow\n  Class \"Currency\"\nHide # $type->currency $tier->a\n    PlayAlertSound 2 100\nShow # %HS4 $type->currency->catalysts $tier->d !currency_d\n    PlayAlertSound 4 100\nShow # $type->uniques $tier->t1 !apex_stier\n    PlayAlertSound None\n";
+        assert_eq!(
+            blocks(text)
+                .iter()
+                .map(|b| b.0.as_str())
+                .collect::<Vec<_>>(),
+            ["Catalysts D", "Unique T1"]
+        );
+    }
+
+    #[test]
+    fn ckaiba_override_respects_exact_tier_not_shared_sound_or_silent_rule() {
+        let original = "Show # $type->currency $tier->s !apex_stier\n    CustomAlertSound \"Divn.mp3\" 140\nShow # %H7 $type->currency $tier->b !currency_b\n    CustomAlertSound \"Shared.wav\" 102\nShow # %H7 $type->currency->omen $tier->b !currency_b\n    CustomAlertSound \"Shared.wav\" 152\nShow # $type->currency $tier->b !currency_b\n    PlayAlertSound None\nShow # $type->uniques $tier->t1 !apex_stier\n    CustomAlertSound \"Shared.wav\" 300\nHide # $type->currency $tier->b !currency_b\n    CustomAlertSound \"Shared.wav\" 82\n";
+        let dir = tempfile::tempdir().unwrap();
+        let wave = dir.path().join("Tone.wav");
+        fs::write(&wave, b"RIFF....WAVEtest").unwrap();
+        let input = Input {
+            bytes: original.as_bytes().to_vec(),
+            label: "Ckaiba".into(),
+            version: None,
+            source_path: None,
+        };
+        let rows = input.tiers();
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["currency s", "currency b", "omens b", "unique t1"]
+        );
+        assert_eq!(rows[1].sounds, ["Shared.wav"]);
+        assert_eq!(rows[1].silent_blocks, 1);
+        let mut ws = Workspace::open(dir.path()).unwrap();
+        ws.select_tier_sound(&input, "currency b", &wave).unwrap();
+        let result = ws.render_with_tiers(&input).unwrap().text;
+        let expected = original.replacen(
+            "Shared.wav",
+            &format!("AnimoriSounds/{}.wav", sha256(b"RIFF....WAVEtest")),
+            1,
+        );
+        assert_eq!(result, expected);
+    }
+
+    #[test]
     fn one_row_can_change_shared_sample_and_restore_without_touching_loot() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("dest");
@@ -421,6 +581,4 @@ mod tests {
         assert_eq!(output.matches("PlayAlertSound None").count(), 2);
         assert_eq!(output.matches("AnimoriSounds/").count(), 1);
     }
-
-
 }

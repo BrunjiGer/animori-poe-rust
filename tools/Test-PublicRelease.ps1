@@ -1,5 +1,5 @@
 
-param([Parameter(Mandatory)][string]$Release,[Parameter(Mandatory)][string]$ProofRoot,[ValidatePattern('^v1\.9\.0-preview\.[1-9][0-9]{0,8}$')][string]$BaseTag='v1.9.0-preview.22', [string]$UpdateRelease, [ValidatePattern('^v1\.9\.0-preview\.[1-9][0-9]{0,8}$')][string]$UpdateTag='v1.9.0-preview.23')
+param([Parameter(Mandatory)][string]$Release,[Parameter(Mandatory)][string]$ProofRoot,[ValidatePattern('^v1\.9\.0-preview\.[1-9][0-9]{0,8}$')][string]$BaseTag='v1.9.0-preview.22', [string]$UpdateRelease, [ValidatePattern('^v1\.9\.0-preview\.[1-9][0-9]{0,8}$')][string]$UpdateTag='v1.9.0-preview.23', [switch]$InstallOnly, [switch]$VerifySoundPack)
 $ErrorActionPreference='Stop'
 Push-Location -LiteralPath (Split-Path $PSScriptRoot)
 $root=(New-Item -ItemType Directory -Path $ProofRoot).FullName
@@ -127,6 +127,14 @@ try {
   if((Get-FileHash -LiteralPath $app).Hash -ne (Get-FileHash -LiteralPath $installedApp).Hash){throw 'Installed payload differs from published payload.'}
   $null=Invoke-Proof $installedApp @('--distribution-health',$tag) 0
   if(Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'AnimoriPoe')){throw 'Initial setup created gameplay or settings state.'}
+
+  if($VerifySoundPack){
+    Invoke-Proof $installedApp @('--sound-pack-public-health') 0
+  }
+  if($InstallOnly){
+    'PASS: exact setup payload verified in disposable Windows profile; no production app/process, system shortcut or settings touched.'
+    return
+  }
 
   # The harness-only setup injects public-looking GitHub JSON without network or UI.
   # This feature is never compiled into the shipped setup.

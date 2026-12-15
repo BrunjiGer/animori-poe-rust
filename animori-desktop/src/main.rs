@@ -24,6 +24,8 @@ mod tray;
 #[cfg(windows)]
 mod tray_icon;
 mod tooltip_ui;
+#[cfg(windows)]
+mod evaluate;
 mod visible_probe;
 mod window_surface;
 mod win;
@@ -99,6 +101,7 @@ fn main() {
                 scan.files.len(), scan.inaccessible, scan.links, scan.rejected_cache, scan.limited);
             Ok(())
         })(),
+        Some("--sound-pack-public-health") if args.len()==1 => official_filter::public_health(),
         Some("--build-official-filter-pack") if args.len()==5 => {
             let p=args[1..].iter().map(PathBuf::from).collect::<Vec<_>>();
             official_filter::build_pack(&p[0], &p[1], &p[2], &p[3])

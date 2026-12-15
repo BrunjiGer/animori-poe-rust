@@ -130,6 +130,7 @@ impl App {
         }
     }
     pub(super) unsafe fn plain_reset(&mut self, caption: &str) {
+        self.save_farm_draft();
         self.publish_style();
         for h in self.c.children.drain(..) {
             DestroyWindow(h);
@@ -447,6 +448,10 @@ impl App {
             149,
         );
         self.btn("Save settings", BSAVE, 812, 568, 151);
+        // Keep the draft checkbox alive while Advanced is collapsed. Only Save
+        // commits the user's choice; switching sheets abandons it as before.
+        self.c.c = self.check(1041, self.settings.anonymous_listings, 42, 621);
+        if !self.advanced || !self.fixture { ShowWindow(self.c.c, SW_HIDE); }
         if self.advanced {
             self.btn("Refresh poe.ninja", BREFRESH, 42, 612, 152);
             if !self.fixture && crate::public_release::installed_launcher().is_some() {
@@ -455,7 +460,7 @@ impl App {
             }
         }
         self.label(
-            "Native preview · signed GitHub updates not enabled",
+            "Native preview · immutable GitHub updates",
             565,
             626,
             400,
@@ -526,7 +531,7 @@ impl App {
             .map(|r| r.mechanic.as_str())
             .unwrap_or("Ritual");
         self.label(
-            &format!("FARM JOURNAL   /   {}", self.settings.league()),
+            &format!("FARM JOURNAL   /   {}", active.as_ref().map(|run| run.league.as_str()).unwrap_or(self.settings.league())),
             20,
             27,
             380,
@@ -538,7 +543,7 @@ impl App {
         SetTimer(self.root, STATUS_TIMER, 1000, None);
         self.c.a = self.combo(
             name.to_owned(),
-            &["Ritual", "Expedition", "Breach", "Other"],
+            &["Ritual", "Expedition", "Breach", "Abyss", "Other"],
             true,
             20,
             165,
@@ -568,8 +573,18 @@ impl App {
         self.c.c = self.edit("", 20, 407, 509);
         self.label("Sales received (Chaos, optional)", 20, 449, 395, 20);
         self.c.d = self.edit("", 20, 470, 509);
-        EnableWindow(self.c.reward_name, active.is_some() as i32);
-        EnableWindow(self.c.reward_qty, active.is_some() as i32);
+        EnableWindow(self.c.a, active.is_none() as i32);
+        for field in [self.c.reward_name, self.c.reward_qty, self.c.c, self.c.d, GetDlgItem(self.root, BQUOTE)] {
+            EnableWindow(field, active.is_some() as i32);
+        }
+        self.displayed_farm_run = active.as_ref().map(|run| run.start);
+        if let (Some(run), Some((start, draft))) = (active.as_ref(), self.farm_draft.take())
+            && run.start == start
+        {
+            for (h, text) in [self.c.b, self.c.reward_name, self.c.reward_qty, self.c.c, self.c.d].into_iter().zip(draft) {
+                show(h, &text);
+            }
+        }
         self.btn(
             if active.is_some() {
                 "FINISH RUN"
@@ -691,6 +706,10 @@ impl App {
         show(self.c.farm_time, &secs_s);
     }
     pub(super) unsafe fn farm_quote(&mut self) {
+        if self.ledger.active.as_ref().is_some_and(|run| run.league != self.settings.league()) {
+            self.status("Switch back to the run's league before adding a quote.");
+            return;
+        }
         if self.ledger.active.is_none() {
             self.status("Start a run before adding loot.");
             return;
@@ -998,61 +1017,105 @@ impl App {
 impl App {
     pub(super) unsafe fn paint_price(&self, dc:HDC) {
         use crate::compact_price as paper;
-        let (w,h)=self.view_size;
+        let (width,_)=self.price_shape();
+        let height=self.view_size.1;
         let l=self.price_layout();
         let f=|x:i32,y:i32,wide:i32,tall:i32|RECT{
             left:self.sp(x),top:self.sp(y),right:self.sp(x+wide),bottom:self.sp(y+tall)
         };
-        let poly=|shape:&[(i32,i32)],color:u32| {
-            let points:Vec<_>=shape.iter().map(|&(x,y)|(self.sp(x),self.sp(y))).collect();
-            price_ui::polygon(dc,&points,color);
+        let draw=|x:i32,y:i32,wide:i32,tall:i32,col:u32|price_ui::fill(dc,f(x,y,wide,tall),col);
+        let poly=|items:&[(i32,i32)],col| {
+            let pts:Vec<_>=items.iter().map(|(x,y)| POINT{x:self.sp(*x),y:self.sp(*y)}).collect();
+            let pen=SelectObject(dc,GetStockObject(NULL_PEN));
+            let brush=SelectObject(dc,GetStockObject(DC_BRUSH));
+            let old=SetDCBrushColor(dc,rgb(col));
+            Polygon(dc,pts.as_ptr(),pts.len() as i32);
+            SetDCBrushColor(dc,old);
+            SelectObject(dc,brush);
+            SelectObject(dc,pen);
         };
-        price_ui::fill(dc,f(0,0,w,h),paper::NIGHT);
-        poly(&[(0,6),(413,0),(393,35),(0,44)],paper::FLAP_RED);
-        poly(&[(14,8),(184,5),(172,34),(12,38)],paper::RED);
-        poly(&[(178,6),(192,6),(183,33),(168,35)],0xd75250);
-        for i in 0..6 {
-            poly(&[(365+i*4,4+i*4),(382+i*4,1+i*4),(383+i*4,2+i*4),(366+i*4,5+i*4)],0x963c3a);
+        draw(0,0,width,height,paper::NIGHT);
+        desk_ink::price_nav(dc,self.dpi,width,self.show_rail());
+        let panel_w=452;
+        poly(&[(18,144),(140,141),(281,142),(panel_w,138),(panel_w-1,l.card_bottom-7),(panel_w-13,l.card_bottom),(18,l.card_bottom)],paper::PANEL);
+        if self.show_rail(){
+            draw(470,138,136,l.card_bottom-173,0x191516);
+            draw(470,138,1,l.card_bottom-173,0x4b3935);
         }
-        poly(&[(w-18,0),(w,19),(w-18,19)],paper::FLAP_RED);
-        let italic=price_ui::editorial_font(self.sp(15),FW_BOLD as i32,"Segoe UI",true);
-        let serif=price_ui::editorial_font(self.sp(28),FW_BOLD as i32,"Georgia",false);
-        let condensed=price_ui::editorial_font(self.sp(10),FW_NORMAL as i32,"Consolas",false);
-        let secondary=price_ui::editorial_font(self.sp(13),FW_NORMAL as i32,"Segoe UI",false);
-        let center=DT_VCENTER|DT_SINGLELINE|DT_CENTER|DT_END_ELLIPSIS;
-        literal(dc,italic,"EVALUATE",f(25,10,145,27),0xffecd6,DT_SINGLELINE|DT_VCENTER);
         if let Some(card)=&self.card {
-            let item_class=self.item["ItemClass"].as_str().filter(|s|!s.is_empty())
-                .or_else(||self.raw_item.lines().find_map(|s|s.strip_prefix("Item Class: ")))
-                .unwrap_or("");
-            let rarity=card.rarity.trim_end_matches(" ITEM");
-            let eyebrow=format!("{rarity}   /   {}",item_class.to_uppercase());
-            literal(dc,condensed,&eyebrow,f(20,44,w-40,19),0xeac184,center);
-            literal(dc,serif,&card.title,f(19,63,w-38,40),0xf7e9d0,center);
-            literal(dc,secondary,&card.subtitle,f(19,100,w-38,17),0xcab9a5,center);
-            literal(dc,secondary,&window_text(self.c.inspector_note),f(19,117,w-38,18),0xcab9a5,center);
+            let rarity=card.rarity.split_whitespace().next().unwrap_or("ITEM");
+            let accent=price_view::item_rarity_accent(rarity);
+            let label=if self.item["Category"].as_str().is_some_and(|c|c.contains("sword")) {
+                format!("{rarity} SWORD")
+            } else {card.rarity.clone()};
+            let title=if self.profile==crate::evaluate::Profile::Craft && !card.subtitle.is_empty(){&card.subtitle}else{&card.title};
+            let k=format!("{}\n{}\n{}\n{accent}",title,card.subtitle,label);
+            let (x,y,aw,ah)=(self.sp(13),self.sp(47),self.sp(445),self.sp(86));
+            if !desk_ink::price_tile(dc,x,y,aw,ah,1,&k,|off,_| {
+                price_ui::fill(off,RECT{left:0,top:0,right:2*aw,bottom:2*ah},paper::NIGHT);
+                chrome::evaluate_chrome(off,0,0,2*aw,2*ah,title,&card.subtitle,&label,accent);
+            }) {
+                chrome::evaluate_chrome(dc,x,y,aw,ah,title,&card.subtitle,&label,accent);
+            }
         }
-        for font in [italic,serif,condensed,secondary] {DeleteObject(font);}
-        if let Some(y)=self.flap_top() {
-            let (x,z,b)=(paper::MARGIN,w-paper::MARGIN,y+paper::FLAP);
-            poly(&[(x,y+14),(x+13,y),(x+24,y+14),(z,y+14),(z,b),(x,b)],paper::RED);
-            poly(&[(x+1,y+15),(x+13,y+2),(x+24,y+15),(z-1,y+15),(z-1,b-1),(x+1,b-1)],paper::FLAP_RED);
-            poly(&[(32,y+39),(141,y+39),(136,y+69),(29,y+69)],paper::RED);
-            price_ui::fill(dc,f(34,y+41,101,1),0xdb6b6e);
+        let ui=price_ui::editorial_font(self.sp(12),FW_NORMAL as i32,"Segoe UI",false);
+        let small=price_ui::editorial_font(self.sp(10),FW_NORMAL as i32,"Segoe UI",false);
+        let big=price_ui::editorial_font(self.sp(21),FW_BOLD as i32,"Segoe UI",false);
+        let center=DT_VCENTER|DT_SINGLELINE|DT_CENTER|DT_END_ELLIPSIS;
+        let left=DT_VCENTER|DT_SINGLELINE|DT_LEFT|DT_END_ELLIPSIS;
+        let right=DT_VCENTER|DT_SINGLELINE|DT_RIGHT|DT_END_ELLIPSIS;
+        if self.show_rail() {
+            literal(dc,small,"MIN",f(475,140,58,16),0xb4a69d,center);
+            literal(dc,small,"MAX",f(538,140,58,16),0xb4a69d,center);
         }
-        price_ui::fill(dc,f(20,l.header-6,w-40,1),0x675248);
-        if self.price_advanced {
-            price_ui::fill(dc,f(20,l.table,w-40,138),0x241c1f);
-            price_ui::fill(dc,f(20,l.table,w-40,1),0x675248);
-            return;
+        if self.item["Currency"]==true {
+            literal(dc,ui,&window_text(self.c.inspector_note),f(22,150,426,24),0x64534a,center);
         }
-        let mut table:RECT=std::mem::zeroed();
-        GetClientRect(self.c.table,&mut table);
-        let top=self.sp(l.table);
-        price_ui::fill(dc,RECT{left:self.sp(20),top,right:self.sp(w-20),bottom:top+table.bottom},paper::PAPER);
-        if self.full_offer.is_some() || self.showing_raw {
-            price_ui::fill(dc,f(20,l.header,w-40,paper::HEADER_H),0xd3bca1);
+        if let Some((text,on))=self.flag_visible_label(){
+            if on {draw(154,l.condition+3,161,16,price_ui::ITEM_SELECTION);}
+            literal(dc,ui,&if on{format!("◆  {text}")}else{text.to_string()},
+                f(130,l.condition,212,22),price_ui::ITEM_INK,center);
         }
+        draw(90,l.profile-1,290,1,0xbca998);
+        draw(18,l.estimate,434,53,0x2b2422);
+        draw(18,l.estimate,3,53,0xac242a);
+        desk_ink::price_stamp(dc,f(31,l.estimate+10,130,27),"LISTED RANGE",self.dpi,2,0x2b2422,0xf0e2ce,17);
+        let mut ledger:RECT=std::mem::zeroed();
+        let slots=if GetClientRect(self.c.table,&mut ledger)!=0 {ledger.bottom/self.sp(paper::OFFER_H).max(1)}else{0};
+        let top=SendMessageW(self.c.table, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+        let span=self.offer_rows.iter().skip(top).take(slots as usize).filter_map(|r|self.offers.get(r.offer)).collect::<Vec<_>>();
+        let sample=if self.fixture{"SAMPLE LISTINGS"}else{"TRADE LISTINGS"};
+        let value=if let Some(first)=span.first() {
+            if span.iter().any(|r|r.currency != first.currency) {
+                "Mixed currencies".to_owned()
+            } else if span.iter().all(|r|r.price.is_finite()&&r.price>0.) {
+                let lo=span.iter().map(|r|r.price).fold(f64::INFINITY,f64::min);
+                let hi=span.iter().map(|r|r.price).fold(f64::NEG_INFINITY,f64::max);
+                let abbr=match first.currency.as_str(){"exalted"=>"ex","divine"=>"div","chaos"=>"c",v=>v};
+                if lo==hi {format!("{lo} {abbr}")}else{format!("{lo}–{hi} {abbr}")}
+            } else {"Unavailable".to_owned()}
+        } else {"No priced lots".to_owned()};
+        let value_font=if value.chars().count()>13{ui}else{big};
+        literal(dc,value_font,&value,f(166,l.estimate+1,122,48),0xf0e2ce,left);
+        literal(dc,small,sample,f(304,l.estimate+7,133,19),0xc6b3a4,right);
+        literal(dc,small,"Visible asks · Not a market estimate",f(236,l.estimate+28,201,18),0xc6b3a4,right);
+        if let Some(results)=&self.offer_window {
+            literal(dc,ui,&format!("{} / {}",span.len(),results.total),f(22,l.source,75,26),0xc6b3a4,left);
+        }
+        poly(&[(18,l.sheet+4),(135,l.sheet),(319,l.sheet+2),(452,l.sheet-2),(450,l.bottom-1),(440,l.bottom+4),(18,l.bottom+4)],paper::PAPER);
+        desk_ink::price_stamp(dc,f(29,l.sheet+3,124,23),"PRICE SHEET",self.dpi,3,paper::PAPER,0x231b18,17);
+        literal(dc,small,if self.fixture{"Sample Data"}else{"Listed prices"},f(329,l.sheet+2,109,23),0x674f47,right);
+        draw(25,l.header-2,414,1,0xbca998);
+        if !self.price_advanced && self.full_offer.is_none() && !self.showing_raw && !self.showing_criteria && self.offer_rows.len()>slots as usize {
+            let frac=slots as f64 / self.offer_rows.len() as f64;
+            let track=(l.bottom-l.table).max(1);
+            let bar=((frac*track as f64).round() as i32).max(12).min(track);
+            let max_top=self.offer_rows.len().saturating_sub(slots as usize).max(1);
+            let dy=((track-bar) as f64*top.min(max_top) as f64 / max_top as f64).round() as i32;
+            draw(447,l.table,5,track,0xd3c4b4);
+            draw(447,l.table+dy,5,bar,0x976b5c);
+        }
+        DeleteObject(ui);DeleteObject(small);DeleteObject(big);
     }
 
 }

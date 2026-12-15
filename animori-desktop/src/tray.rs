@@ -20,8 +20,10 @@ pub const EXIT: u32 = 20_103;
 pub const SETTINGS: u32 = 20_104;
 pub const SOUND_PACK: u32 = 20_105;
 const STYLE_DATA: usize = 0xa710_0000;
-const ITEMS: [(u32, &str); 5] = [
+pub const LAST_PRICE: u32 = 20_106;
+const ITEMS: [(u32, &str); 6] = [
     (SHOW, "Loot Ledger"),
+    (LAST_PRICE, "Last Price Check"),
     (JOURNAL, "Farm Journal"),
     (SOUND_PACK, "Animori Sound Pack"),
     (SETTINGS, "Settings"),
@@ -105,7 +107,7 @@ impl Tray {
         }
     }
     // Version 4 supplies anchor coordinates for mouse/keyboard activation.
-    pub unsafe fn menu(&self, wp: usize) -> u32 {
+    pub unsafe fn menu(&self, wp: usize, have_price: bool) -> u32 {
         let owner = self.data.hWnd;
         let mut p: POINT = std::mem::zeroed();
         if self.modern {
@@ -119,6 +121,9 @@ impl Tray {
         let Some(menu) = menu else {
             return 0;
         };
+        if !have_price {
+            EnableMenuItem(menu, LAST_PRICE, MF_BYCOMMAND | MF_GRAYED);
+        }
         SetForegroundWindow(owner);
         let choice = TrackPopupMenu(
             menu,

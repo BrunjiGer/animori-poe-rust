@@ -1,6 +1,28 @@
 //! Single-column Price Check: item, selectable stats and the market in view.
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
+use crate::evaluate::Profile;
+
+/// Rarity names and colors are independent from editable filter selection.
+/// RGB literals are deliberately ink-friendly, never a trade-result verdict.
+pub(super) fn item_rarity_accent(rarity: &str) -> u32 {
+    match rarity.to_ascii_lowercase().split_whitespace().next() {
+        Some("unique") => 0xffab72,
+        Some("rare") => 0xf5d47d,
+        Some("magic") => 0xa8bffa,
+        Some("normal") => 0xe2dbc9,
+        _ => 0xc1b7a7,
+    }
+}
+
+#[test]
+fn rarity_ink_only_accepts_the_authoritative_kind() {
+    assert_eq!(item_rarity_accent("UNIQUE ITEM"), 0xffab72);
+    assert_eq!(item_rarity_accent("RARE"), 0xf5d47d);
+    assert_eq!(item_rarity_accent("Magic"), 0xa8bffa);
+    assert_eq!(item_rarity_accent("Normal"), 0xe2dbc9);
+    assert_eq!(item_rarity_accent("ITEM"), 0xc1b7a7);
+}
 use crate::{
     compact_price as compact,
     tooltip_ui::{self, TOOLTIP_ID},
@@ -30,6 +52,37 @@ pub(super) const IDENTIFICATION: i32 = 286;
 pub(super) const MIRRORING: i32 = 287;
 
 pub(super) const PICK_UNIQUE: i32 = 288;
+pub(super) const PRICE_ORDER: i32 = 289;
+pub(super) const PROFILE_FIRST: i32 = 290;
+pub(super) const PROFILE_LAST: i32 = 293;
+pub(super) const LISTED_ORDER: i32 = 294;
+pub(super) const METRIC_ORDER: i32 = 295;
+pub(super) const QUALITY_ORDER: i32 = 296;
+pub(super) const RARITY: i32 = 297;
+pub(super) const BASE_RARITY: i32 = 298;
+pub(super) const BASE_SELECT: i32 = 299;
+pub(super) const CULTIVATED: i32 = 332;
+pub(super) const MODIFIABLE: i32 = 333;
+pub(super) const CONNECT_ACCOUNT: i32 = 334;
+pub(super) const MARKET_TRACK: i32 = 335;
+pub(super) const CRITERIA_REVIEW: i32 = 336;
+pub(super) const CLEAR_ITEM_FILTERS: i32 = 337;
+pub(super) const MARKET_SCROLL: u32 = WM_APP+81;
+
+
+#[derive(Clone, Copy)]
+enum Relax {
+    Age(usize),
+    Currency(usize),
+    Modifier(usize),
+}
+#[derive(Clone, Copy)]
+pub(super) struct Recovery {
+    change: Relax,
+    applied: bool,
+}
+pub(super) const SVALINN_SAMPLE: &str = "Item Class: Shields\nRarity: Unique\nSvalinn\nCrucible Tower Shield\n--------\nYou take 2% of damage from Blocked Hits";
+
 const CONDITIONS: [(i32, &str, &str); 3] = [
     (CORRUPTION, "misc_filters.corrupted:", "Corruption"),
     (IDENTIFICATION, "misc_filters.identified:", "Identification"),
@@ -44,12 +97,12 @@ const CC: [&str; 5] = [
 ];
 const PP: [&str; 4] = [
     "Instant Buyout",
-    "Instant + in-person",
+    "Instant + trade",
     "Online sellers",
     "Any seller",
 ];
 const AA: [&str; 7] = [
-    "Any time",
+    "Any Time",
     "Last day",
     "Last 3 days",
     "Last week",
@@ -62,6 +115,8 @@ struct ModInk {
     line: tooltip_ui::Line,
     enabled: bool,
     numeric: bool,
+    gap: i32,
+    range_badge: Option<String>,
     editing: bool,
 }
 #[derive(Default)]
@@ -90,11 +145,19 @@ pub(super) unsafe fn draw_mod_ink(d: &DRAWITEMSTRUCT) {
                 }
             });
         }
+        let mut inset=*d;
+        if let Some(r) = item && r.gap>0 {
+            let before=inset.rcItem.top;
+            inset.rcItem.top += (f64::from(r.gap)*m.dpi).round() as i32;
+            let mut gap=inset; gap.rcItem.bottom=inset.rcItem.top; gap.rcItem.top=before;
+            price_ui::draw_tooltip(&gap,Some(&tooltip_ui::Line{text:"--".into(),index:None}), false,false,None,false,m.font,m.dpi);
+        }
         price_ui::draw_tooltip(
-            d,
+            &inset,
             item.map(|r| &r.line),
             item.is_some_and(|r| r.enabled),
             item.is_some_and(|r| r.numeric),
+            item.and_then(|r| r.range_badge.as_deref()),
             item.is_some_and(|r| r.editing),
             m.font,
             m.dpi,
@@ -107,12 +170,34 @@ impl App {
         let rows = self
             .tooltip
             .iter()
-            .map(|line| {
+            .enumerate().map(|(n,line)| {
                 let filter = line.index.and_then(|i| self.filters.get(i));
                 ModInk {
-                    line: line.clone(),
+                    gap:self.row_gap(n),
+                    line: {
+                        let mut ink = line.clone();
+                        if let Some(i) = line.index {
+                            let m = &self.item["Mods"][i];
+                            if let Some(tier) = m["Tier"].as_u64().filter(|_| m["Upper"].is_null()) {
+                                let side = m["Affix"].as_str().unwrap_or("T");
+                                ink.text = format!("{side}{tier}  {}", ink.text);
+                            } else if let (Some(lo),Some(roll),Some(hi))=(m["Lower"].as_f64(),m["Roll"].as_f64(),m["Upper"].as_f64())
+                                && hi > lo && (lo..=hi).contains(&roll) {
+                                let pct = 100. * (roll-lo)/(hi-lo);
+                                let inverted = m["Id"].as_str().is_some_and(|id|self.profile.defaults(m,id,Some(roll),true).0.is_empty());
+                                ink.text = format!("{:.0}%|{}", if inverted {100.-pct}else{pct},ink.text);
+                            } else if m["Id"]=="pseudo.pseudo_total_attributes"
+                                && let Some(pct)=self.attribute_percentile(m["Roll"].as_f64())
+                            {
+                                ink.text=format!("{pct:.0}%|{}",ink.text);
+                            }
+                        }
+                        ink
+                    },
                     enabled: filter.is_some_and(|f| f.enabled),
                     numeric: filter.is_some_and(|f| f.roll.is_some()),
+                    range_badge: filter.filter(|f| f.enabled && f.roll.is_some())
+                        .map(|f| compact::range_badge(&f.low, &f.high)),
                     editing: line.index.is_some() && line.index == self.range_edit,
                 }
             })
@@ -126,11 +211,34 @@ impl App {
             }
         });
     }
+    // Sum only known leaf rolls when they account for the complete aggregate.
+    // The clipboard may not expose these ranges on other items; don't guess.
+    fn attribute_percentile(&self,roll:Option<f64>)-> Option<f64> {
+        let roll=roll?;
+        let mods=self.item["Mods"].as_array()?;
+        let mut limits=[0.0f64;3];
+        let mut n=0;
+        for row in mods.iter().filter(|m|m["Id"].as_str().is_some_and(|s|s.starts_with("explicit."))
+            && m["Actual"].as_str().is_some_and(is_single_attribute)) {
+            let lo=row["Lower"].as_f64()?;
+            let v=row["Roll"].as_f64()?;
+            let hi=row["Upper"].as_f64()?;
+            if !(lo..=hi).contains(&v){return None;}
+            limits[0]+=lo;limits[1]+=v;limits[2]+=hi;n+=1;
+        }
+        (n>=2&&(limits[1]-roll).abs()<0.0001&&limits[2]>limits[0])
+            .then(||100.0*(roll-limits[0])/(limits[2]-limits[0]))
+    }
     pub(super) unsafe fn build_price(&mut self, item: Value, full: &str) {
         self.item = item;
         self.raw_item = full.to_owned();
-        self.card = Some(crate::parsed_card::build(&self.item, full));
+        self.rebuild_price(false);
+    }
+
+    pub(super) unsafe fn rebuild_price(&mut self, resume: bool) {
+        self.card = Some(crate::parsed_card::build(&self.item, &self.raw_item));
         self.showing_raw = false;
+        self.showing_criteria = false;
         self.full_offer = None;
         self.expanded_body = false;
         self.range_edit = None;
@@ -146,15 +254,22 @@ impl App {
         self.offer_opt_in_pending = false;
         self.pinned_price = false;
         KillTimer(self.root, PIN_WATCH);
-        self.preset_drafts = [None, None];
-        self.exact_base = !self.can_relax_base();
-        // Exact identity and stat-roll tolerance are separate controls.
-        self.broad = true;
+        // Resume only the last in-memory item and filters. Old offers and
+        // unfinished requests are never presented as a fresh market response.
+        if !resume {
+            self.rarity_choice = None;
+            self.sort_by = Default::default();
+            self.high_first = false;
+            self.preset_drafts = [None, None];
+            self.profile = Profile::initial(&self.item, self.can_relax_base(), &self.raw_item);
+            self.exact_base = self.profile == Profile::Craft || !self.can_relax_base();
+            self.filters = self.default_price_filters();
+        }
         self.clear_offers();
-        self.filters = self.default_price_filters();
         self.sort_price_mods();
 
-        let (w, _) = self.resize(true);
+        self.resize(true);
+        let w=compact::WIDTH;
         self.reset("PRICE CHECK");
         show(self.root, "Animori Poe Native | Price Check");
         ShowWindow(self.c.heading, SW_HIDE); // vector masthead painted by the parent
@@ -188,6 +303,7 @@ impl App {
         if !self.unique_candidates().is_empty() {
             let pick = self.btn("Choose unique >", PICK_UNIQUE, 242, 111, 179);
             self.place(pick, 242, 111, 179, 24);
+            if let Some(choice) = self.item["SelectedUnique"].as_str() { show(pick, choice); }
         }
         self.c.selected_count = self.control("STATIC", "", 0, 2, 261, 148, 117, 17);
         self.c.fold = self.btn("Matched mods", FOLD, 19, 146, 123);
@@ -196,7 +312,10 @@ impl App {
         self.c.match_broad = self.btn("", PRESET_LOWER, 325, 0, 86);
         let b = self.btn("All mods", ALL_MODS, 136, 144, 84);
         self.place(b, 136, 144, 84, 21);
-        self.place(self.c.selected_count, 244, 148, 132, 17);
+        self.place(self.c.selected_count, 219, 147, 58, 17);
+        for (i, profile) in self.price_profiles().iter().enumerate() {
+            self.btn(profile.name(), PROFILE_FIRST + i as i32, 20, 0, 100);
+        }
         let up = self.btn("↑", MODS_UP, 382, 144, 18);
         let down = self.btn("↓", MODS_DOWN, 403, 144, 18);
         self.place(up, 382, 144, 18, 21);
@@ -251,6 +370,11 @@ impl App {
         self.c.offer_status = self.control("STATIC", "", 0, 2 | 0x4000, 0, 0, 150, 19);
         self.c.estimate = self.control("STATIC", "", 0, 0x4080, 0, 0, 190, 19);
         show(self.c.offer_status, "Asking prices");
+        // Only an explicit new Alt+E on a stack can request the league
+        // Currency table. Do not send the item, retry or displace an Alt+F scan.
+        if !resume && !self.fixture && self.currency_stack().is_some() && !self.pricing.is_loading() {
+            self.request_prices(&["Currency"], false);
+        }
         self.update_price_reference();
         let saved = self
             .listing_preference
@@ -263,6 +387,7 @@ impl App {
                 ..Default::default()
             });
         self.collapse_seller = saved.collapse_seller;
+        self.listing_preference = Some(saved);
         self.c.currency = self.listing_combo(
             CURRENCY,
             &CC,
@@ -310,12 +435,13 @@ impl App {
             "STATIC",
             "",
             HEADERS,
-            0xD,
+            0xD | 0x100, // SS_OWNERDRAW | SS_NOTIFY
             compact::MARGIN,
             0,
             w - compact::MARGIN * 2,
             compact::HEADER_H,
         );
+        SetWindowSubclass(self.c.offer_headers, Some(price_sort_click), 797, 0);
         self.c.table = self.control(
             "LISTBOX",
             "",
@@ -332,13 +458,19 @@ impl App {
         );
         SetWindowSubclass(self.c.table, Some(offer_click), 796, 0);
         theme::scroll_list(self.c.table);
-        self.c.no_offers = self.label("Choose criteria, then search listings.", 30, 0, w - 62, 45);
+        let track=self.control("STATIC","",MARKET_TRACK,0x100,0,0,7,12);
+        SetWindowLongW(track,GWL_EXSTYLE,GetWindowLongW(track,GWL_EXSTYLE)|WS_EX_TRANSPARENT as i32);
+        SetWindowSubclass(track,Some(track_input),824,0);
+        self.c.no_offers = self.label(if self.fixture { "Choose criteria, then search listings." } else {
+            "Live listings are not bundled. Use Open on PoE Trade."
+        }, 30, 0, w - 62, 45);
         self.c.details = self.control(
             "EDIT",
             "",
             0,
             WS_TABSTOP
                 | WS_BORDER
+                | WS_VSCROLL
                 | ES_MULTILINE as u32
                 | ES_AUTOVSCROLL as u32
                 | ES_READONLY as u32,
@@ -359,12 +491,17 @@ impl App {
         self.place(search, 20, 568, 157, 31);
         self.c.more = self.btn("Next page", MORE_OFFERS, 184, 568, 94);
         self.place(self.c.more, 184, 568, 94, 31);
-        let trade = self.btn("Open trade site", BOPEN, 285, 568, 136);
+        let trade = self.btn("Open on PoE Trade", BOPEN, 285, 568, 136);
         self.place(trade, 285, 568, 136, 31);
+        self.btn("0 item filters", CRITERIA_REVIEW, 24, 0, 242);
+        self.btn("Clear item filters", CLEAR_ITEM_FILTERS, 308, 0, 138);
         self.btn("Advanced", PRICE_ADVANCED, 315, 0, 106);
         self.c.advanced_heading = self.label("ADVANCED FILTERS", 20, 0, 250, 23);
-        self.c.age_caption = self.label("Listed within", 20, 0, 100, 24);
+        self.c.age_caption = self.btn("Item rarity", RARITY, 20, 0, 211);
+        self.update_rarity();
         self.btn("Item text", SHOW_DETAILS, 20, 0, 92);
+        self.btn(if self.high_first { "Price: high to low" } else { "Price: low to high" },
+            PRICE_ORDER, 235, 0, 186);
         self.btn("Clear mods", PRESET_CLEAR, 20, 0, 96);
         self.btn("Reset mods", RESET_PRICE, 20, 0, 96);
         let sellers = self.btn(
@@ -386,82 +523,90 @@ impl App {
             EnableWindow(h, self.condition_index(id).is_some() as i32);
         }
         self.update_condition_buttons();
-
+        self.build_rail();
+        self.listing_combo(CULTIVATED, &["Any", "Yes", "No"], 0, 0, 119, 0);
+        self.btn("Modifiable", MODIFIABLE, 0, 0, 100);
+        let connect = self.btn("Connect PoE account", CONNECT_ACCOUNT, 0, 0, 120);
+        EnableWindow(connect, 0);
+        show(connect, "Connect PoE account (unavailable)");
+        self.btn("", BASE_RARITY, 0, 0, 112);
+        self.btn("", BASE_SELECT, 0, 0, 112);
+        for (h,text) in [(self.c.range_min,"min"),(self.c.range_max,"max")] {
+            SendMessageW(h,0x1501,1,super::w(text).as_ptr() as LPARAM);
+        }
         self.layout_price();
         self.set_offer_visible(false);
         self.update_filter_count();
         self.publish_style();
-        self.status(if self.fixture {
-            "Preview fixtures · no market requests"
+        self.status(if !self.fixture {
+            "Public preview · Open on PoE Trade for live listings."
+        } else if resume {
+            "Restored filters. Search for fresh listings."
         } else {
-            "Source build. Advanced opens official trade; no in-app live requests."
+            "Preview fixtures · no market requests"
         });
         theme::redraw(self.root);
     }
 
     fn sort_price_mods(&mut self) {
-        self.tooltip = self
-            .card
-            .as_ref()
-            .map(|card| {
-                let old = tooltip_ui::lines(card, &self.item);
-                let mut rows: Vec<_> = self
-                    .filters
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| {
-                        !CONDITIONS
-                            .iter()
-                            .any(|(_, prefix, _)| f.id.starts_with(prefix))
-                    })
-                    .map(|(i, f)| {
-                        let l = old.iter().find(|l| l.index == Some(i));
-                        let raw = l.map(|l| l.text.clone()).unwrap_or_else(|| match f.roll {
-                            Some(value) => format!("{}: {}", f.caption, value),
-                            None => f.caption.clone(),
-                        });
-                        let pseudo = f.id.starts_with("pseudo.") || f.id.starts_with("sum.");
-                        let aggregate = matches!(
-                            f.id.as_str(),
-                            "equipment_filters.dps"
-                                | "equipment_filters.pdps"
-                                | "equipment_filters.edps"
-                        );
-                        let primary = !self.exact_base && f.enabled && (pseudo || aggregate);
-                        let crafted = self.exact_base
-                            && self.can_relax_base()
-                            && (f.id == "type_filters.ilvl"
-                                || f.id.starts_with("implicit.")
-                                || f.id.starts_with("fractured."));
-                        let priority = if primary || crafted {
-                            0
-                        } else if f.id.starts_with("explicit.")
-                            || f.id.starts_with("implicit.")
-                            || f.id.starts_with("rune.")
-                            || f.id.starts_with("enchant.")
-                        {
-                            1
-                        } else if pseudo {
-                            2
-                        } else {
-                            3
-                        };
-                        (
-                            (priority, !f.enabled),
-                            tooltip_ui::Line {
-                                text: raw,
-                                index: Some(i),
-                            },
-                        )
-                    })
-                    .collect();
-                rows.sort_by_key(|(p, _)| *p);
-                rows.into_iter().map(|(_, r)| r).collect()
-            })
-            .unwrap_or_default();
+        self.tooltip = self.card.as_ref().map(|card| {
+            let old = tooltip_ui::lines(card, &self.item);
+            let has_attr = self.filters.iter().any(|f| f.id == "pseudo.pseudo_total_attributes");
+            let mut rows: Vec<_> = self.filters.iter().enumerate()
+                .filter(|(i,_)| self.searchable_filter(*i))
+                .filter(|(_,f)| !CONDITIONS.iter().any(|(_,p,_)| f.id.starts_with(p))
+                    && !f.id.starts_with("misc_filters.mutated:"))
+                .filter(|(_,f)| !(has_attr && f.id.starts_with("pseudo.") && f.id != "pseudo.pseudo_total_attributes"
+                    && matches!(f.id.as_str(),"pseudo.pseudo_total_strength"|"pseudo.pseudo_total_dexterity"|"pseudo.pseudo_total_intelligence")))
+                .map(|(i, f)| {
+                    let m = &self.item["Mods"][i];
+                    let raw = if let Some(v) = f.roll {
+                        match f.id.as_str() {
+                            "type_filters.ilvl" => format!("Item Level: {v}"),
+                            "req_filters.lvl" => format!("Requires Level: {v}"),
+                            "equipment_filters.rune_sockets" => format!("Rune Sockets: {v}"),
+                            "type_filters.quality" => format!("Quality: +{v}%"),
+                            "equipment_filters.dps" => format!("DPS: {v:.2}"),
+                            "equipment_filters.pdps" => format!("Physical DPS: {v:.2}"),
+                            "equipment_filters.edps" => format!("Elemental DPS: {v:.2}"),
+                            "equipment_filters.crit" => format!("Critical Hit Chance: {v:.2}%"),
+                            "equipment_filters.aps" => format!("Attacks per Second: {v:.2}"),
+                            "pseudo.pseudo_total_attributes" => format!("+{v} total to Attributes"),
+                            _ => old.iter().find(|l| l.index == Some(i)).map(|l| l.text.clone())
+                                .or_else(|| m["Actual"].as_str().map(str::to_owned))
+                                .unwrap_or_else(|| format!("{}: {v}", f.caption)),
+                        }
+                    } else {
+                        old.iter().find(|l| l.index == Some(i)).map(|l| l.text.clone())
+                            .or_else(|| m["Actual"].as_str().map(str::to_owned))
+                            .unwrap_or_else(|| f.caption.clone())
+                    };
+                    let hidden = has_attr && f.id.starts_with("explicit.") && is_single_attribute(&raw);
+                    let priority = Self::mod_priority(&f.id);
+                    ((hidden, priority), tooltip_ui::Line { text: clean_mod_caption(&raw), index: Some(i) })
+                }).collect();
+            rows.sort_by_key(|(p,_)| *p);
+            let mut displayed:Vec<_>=rows.into_iter().map(|(_,r)|r).collect();
+            // Keep unfamiliar and ambiguous raw affixes readable, but
+            // never create a checkbox/range or send an inferred stat ID.
+            for raw in &card.modifiers {
+                if old.iter().any(|l| l.text==*raw && l.index.is_some_and(|i| self.searchable_filter(i))) {
+                    continue;
+                }
+                let text=format!("{} · Not searchable",clean_mod_caption(raw));
+                if !displayed.iter().any(|l|l.text==text && l.index.is_none()){
+                    displayed.push(tooltip_ui::Line{text,index:None});
+                }
+            }
+            displayed
+        }).unwrap_or_default();
     }
 
-    unsafe fn refresh_price_mod_order(&mut self) {
+    fn searchable_filter(&self,i:usize)->bool {
+        self.filters.get(i).is_some_and(|f| self.filters.iter().filter(|other|other.id==f.id).count()==1)
+    }
+
+    pub(super) unsafe fn refresh_price_mod_order(&mut self) {
         self.sort_price_mods();
         self.publish_mod_ink();
         SendMessageW(self.c.tooltip, LB_RESETCONTENT, 0, 0);
@@ -477,12 +622,46 @@ impl App {
             .unwrap_or_default()
     }
 
+    unsafe fn update_rarity(&self) {
+        let caption = self.rarity_choice.unwrap_or_else(|| {
+            if self.item["Unique"] == true { "unique" }
+            else if self.item["Normal"] == true { "normal" }
+            else if self.profile != Profile::Craft { "nonunique" }
+            else if self.item["Magic"] == true { "magic" }
+            else { "rare" }
+        });
+        let gear = self.can_relax_base();
+        let name = if gear || self.item["Unique"] == true { caption } else { "item default" };
+        show(self.c.age_caption, &format!("Rarity: {name}{}", if gear { " ›" } else { "" }));
+        EnableWindow(self.c.age_caption,gear as i32);
+    }
+    pub(super) unsafe fn pick_rarity(&mut self) {
+        if !self.can_relax_base() {return;}
+        let menu=CreatePopupMenu();
+        if menu.is_null() {return;}
+        let choices=[None,Some("normal"),Some("magic"),Some("rare"),Some("nonunique")];
+        for (i,caption) in ["Profile default","Normal","Magic","Rare","Any non-unique"].iter().enumerate() {
+            let checked = if choices[i] == self.rarity_choice { MF_CHECKED } else {0};
+            AppendMenuW(menu,MF_STRING|checked,i+1,w(caption).as_ptr());
+        }
+        let mut r:RECT=std::mem::zeroed();
+        GetWindowRect(if self.price_advanced{self.c.age_caption}else{GetDlgItem(self.root,BASE_RARITY)}, &mut r);
+        let selected=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,r.left,r.bottom,0,self.root,null()) as usize;
+        DestroyMenu(menu);
+        if let Some(&new)=selected.checked_sub(1).and_then(|i|choices.get(i)) && new!=self.rarity_choice {
+            self.rarity_choice = new;
+            self.update_rarity();
+            self.layout_price();
+            self.invalidate();
+        }
+    }
+
     pub(super) unsafe fn pick_unique(&mut self) {
         let choices = self.unique_candidates();
         if choices.is_empty() {return;}
         let menu = CreatePopupMenu();
         if menu.is_null() {return;}
-        AppendMenuW(menu, MF_STRING, 1, w("Any unidentified unique").as_ptr());
+        AppendMenuW(menu, MF_STRING, 1, w("Any unique on base").as_ptr());
         for (i, name) in choices.iter().enumerate() {
             AppendMenuW(menu, MF_STRING, i+2, w(name).as_ptr());
         }
@@ -494,23 +673,24 @@ impl App {
         if selected == 0 {return;}
         let name = selected.checked_sub(2).and_then(|i| choices.get(i)).copied();
         self.set_unique_target(name);
+        if name.is_some() { self.refresh_after_action(); }
     }
 
     unsafe fn set_unique_target(&mut self, name: Option<&str>) {
         let button = GetDlgItem(self.root, PICK_UNIQUE);
         self.item["SelectedUnique"] = json!(name);
-        show(button, name.unwrap_or("Any unidentified unique >"));
+        show(button, name.unwrap_or("Any unique on base >"));
         for f in &mut self.filters {
             if f.id == "misc_filters.identified:false" {
-                f.enabled = name.is_none();
+                f.enabled = false;
             }
         }
         self.update_filter_count();
         self.invalidate();
     }
 
-    fn can_relax_base(&self) -> bool {
-        self.item["Rare"] == true
+    pub(super) fn can_relax_base(&self) -> bool {
+        (self.item["Rare"] == true || self.item["Normal"] == true)
             && self.item["Unique"] != true
             && self.item["Unidentified"] != true
             && !matches!(
@@ -529,13 +709,13 @@ impl App {
         if !self.can_relax_base() {
             "Exact identity"
         } else if self.exact_base {
-            "Base item ›"
+            "Switch to Quick Price ›"
         } else {
-            "Pseudo / type ›"
+            "Switch to Crafting Base ›"
         }
     }
     fn default_price_filters(&self) -> Vec<Filter> {
-        self.item["Mods"]
+        let mut picks: Vec<Filter> = self.item["Mods"]
             .as_array()
             .into_iter()
             .flatten()
@@ -543,29 +723,16 @@ impl App {
                 let id = m["Id"].as_str()?;
                 let caption = m["Caption"].as_str()?;
                 let roll = m["Roll"].as_f64();
-                let base = self.exact_base && self.can_relax_base();
                 let (low, high) = self.prefill(m, id, roll);
-                let enabled = if base {
-                    id == "type_filters.ilvl"
-                        || id.starts_with("implicit.")
-                        || id.starts_with("fractured.")
-                        || id.starts_with("misc_filters.corrupted:")
-                        || id.starts_with("misc_filters.identified:")
-                        || id.starts_with("misc_filters.mirrored:")
-                        || (id.starts_with("explicit.")
-                            && m["Tier"].as_u64().is_some_and(|tier| tier <= 2)
-                            && self.item["Mods"].as_array().is_some_and(|mods| {
-                                mods.iter()
-                                    .filter(|r| {
-                                        r["Id"].as_str().is_some_and(|x| x.starts_with("explicit."))
-                                    })
-                                    .count()
-                                    < 5
-                            }))
+                let enabled = if self.profile == Profile::Craft {
+                    Profile::base_mod(id)
+                } else if self.item["Unique"] == true {
+                    // Name + variant is the initial lookup. Don't silently
+                    // combine it with an exact weapon DPS or every pseudo.
+                    false
                 } else {
-                    m["Auto"] == true
-                        && !(self.item["Unique"] == true && id.starts_with("misc_filters.corrupted:"))
-                        && !(self.item["SelectedUnique"].is_string() && id == "misc_filters.identified:false")
+                    m["Auto"] == true && !id.starts_with("misc_filters.identified:")
+
                 };
                 Some(Filter {
                     id: id.into(),
@@ -576,34 +743,91 @@ impl App {
                     enabled,
                 })
             })
-            .collect()
+            .collect();
+        if self.profile != Profile::Craft && self.item["Rare"] == true {
+            let class = self.item["Category"].as_str().unwrap_or_default();
+            if class.starts_with("flask.") {
+                for f in &mut picks { f.enabled |= f.id.starts_with("explicit."); }
+            } else if self.can_relax_base() {
+                // Public descriptions mention a short set of salient mods.
+                // This local priority is intentionally not sold as an ML score.
+                let mut count = 0;
+                for f in &mut picks {
+                    if f.enabled && !f.id.starts_with("misc_filters.") {
+                        count += 1;
+                        f.enabled = count <= 3;
+                    }
+                }
+                if count == 0 {
+                    let mut explicit: Vec<_> = picks.iter_mut().enumerate()
+                        .filter(|(_,f)| f.id.starts_with("explicit.") || f.id.starts_with("fractured."))
+                        .collect();
+                    explicit.sort_by_key(|(i,_)| self.item["Mods"][*i]["Tier"].as_u64().unwrap_or(u64::MAX));
+                    for (_,f) in explicit.into_iter().take(3) { f.enabled=true; }
+                }
+            }
+        }
+        let mut seen=std::collections::HashSet::new();
+        let duplicates=picks.iter().filter_map(|f| (!seen.insert(f.id.clone())).then_some(f.id.clone())).collect::<std::collections::HashSet<_>>();
+        for f in &mut picks {if duplicates.contains(&f.id){f.enabled=false;}}
+        picks
     }
     fn prefill(&self, model: &Value, id: &str, value: Option<f64>) -> (String, String) {
-        let base = self.exact_base && self.can_relax_base();
-        tooltip_ui::market_bounds(
-            id,
-            value,
-            self.broad,
-            base,
-            self.item["Unique"] == true,
-            (model["Lower"].as_f64(), model["Upper"].as_f64()),
-        )
+        self.profile.defaults(model, id, value, self.item["Unique"] == true)
+    }
+    fn price_profiles(&self) -> &'static [Profile] {
+        if self.filters.iter().all(|f| CONDITIONS.iter().any(|(_,prefix,_)| f.id.starts_with(prefix))) {
+            &[]
+        } else if self.item["Unique"] == true {
+            &[Profile::Exact, Profile::Broad]
+        } else {
+            Profile::options(&self.item, self.can_relax_base())
+        }
     }
     pub(super) unsafe fn toggle_item_preset(&mut self) {
-        if !self.can_relax_base() {
-            return;
+        if !self.can_relax_base() { return; }
+        let p = if self.profile == Profile::Craft {
+            self.preset_drafts[0].as_ref().map_or(Profile::Quick, |(_, p)| *p)
+        } else { Profile::Craft };
+        self.switch_price_profile(p);
+    }
+    pub(super) unsafe fn select_price_profile(&mut self, id: i32) {
+        if let Some(&p) = self.price_profiles().get((id - PROFILE_FIRST) as usize) {
+            self.switch_price_profile(p);
         }
+    }
+    unsafe fn switch_price_profile(&mut self, next: Profile) {
+        if next == self.profile {return;}
         self.save_range_fields();
         self.range_edit = None;
-        self.preset_drafts[usize::from(self.exact_base)] = Some((self.filters.clone(), self.broad));
-        self.exact_base = !self.exact_base;
-        if let Some((saved, broad)) = self.preset_drafts[usize::from(self.exact_base)].take() {
-            self.broad = broad;
-            self.filters = saved;
-        } else {
-            self.broad = true;
-            self.filters = self.default_price_filters();
+        let craft = self.profile == Profile::Craft;
+        let to_craft = next == Profile::Craft;
+        if craft != to_craft {
+            self.preset_drafts[usize::from(craft)] = Some((self.filters.clone(), self.profile));
+            self.exact_base = to_craft || !self.can_relax_base();
+            if let Some((saved, previous)) = self.preset_drafts[usize::from(to_craft)].take() {
+                self.profile = previous;
+                self.filters = saved;
+            } else {
+                self.profile = next;
+                self.filters = self.default_price_filters();
+            }
         }
+        // Preserve selected and hand-tuned bounds when moving between
+        // profiles. Only re-scale untouched suggested numbers.
+        if self.profile != next {
+            for (i, f) in self.filters.iter_mut().enumerate() {
+                let model = &self.item["Mods"][i];
+                let unique = self.item["Unique"] == true;
+                let old = self.profile.defaults(model, &f.id, f.roll, unique);
+                if (f.low.as_str(), f.high.as_str()) == (old.0.as_str(), old.1.as_str()) {
+                    (f.low, f.high) = next.defaults(model, &f.id, f.roll, unique);
+                }
+            }
+            self.profile = next;
+        }
+        if craft != to_craft { self.rarity_choice = None; }
+        self.update_rarity();
         self.refresh_price_mod_order();
         show(GetDlgItem(self.root, ITEM_PRESET), self.item_preset_text());
         self.paint_match_mode();
@@ -615,7 +839,8 @@ impl App {
     pub(super) unsafe fn reset_price_criteria(&mut self) {
         self.range_edit = None;
         self.preset_drafts = [None, None];
-        self.broad = true;
+        self.rarity_choice = None;
+        self.update_rarity();
         self.filters = self.default_price_filters();
         self.refresh_price_mod_order();
         self.paint_match_mode();
@@ -637,84 +862,194 @@ impl App {
         }
     }
 
-    pub(super) unsafe fn layout_price(&self) {
-        let l = self.price_layout();
-        let w = self.view_size.0;
-        let editor = self.range_edit.is_some() && !self.folded_mods;
-        let list = self.c.tooltip;
-        let edit_row = self.editing_mod_row();
-        self.publish_mod_ink();
-        let previous_top = self.mod_top();
-        let height = self.sp(compact::MOD_ROW) * (l.mod_height / compact::MOD_ROW);
-        MoveWindow(
-            list,
-            self.sp(compact::MARGIN),
-            self.sp(compact::MOD_Y),
-            self.sp(w - compact::MARGIN * 2),
-            height,
-            1,
-        );
-        if let Some(row) = edit_row {
-            SendMessageW(list, LB_SETTOPINDEX, row.saturating_sub(1), 0);
-        } else if l.mod_height > 0 {
-            self.set_mod_top(previous_top);
+    fn mod_priority(id:&str) -> usize {
+        match id {
+            "type_filters.ilvl"=>0,
+            "req_filters.lvl"=>1,
+            "equipment_filters.rune_sockets"=>2,
+            "type_filters.quality"=>3,
+            "equipment_filters.dps"=>4,
+            "equipment_filters.pdps"=>5,
+            "equipment_filters.edps"=>6,
+            "equipment_filters.crit"=>7,
+            "equipment_filters.aps"=>8,
+            _ if id.starts_with("equipment_filters.")=>9,
+            _ if id.starts_with("implicit.") || id.starts_with("rune.") =>10,
+            _ if id.starts_with("explicit.") || id.starts_with("fractured.") || id.starts_with("enchant.")=>11,
+            _ if id.starts_with("pseudo.") || id.starts_with("sum.") =>12,
+            _=>13
         }
-        ShowWindow(list, if self.folded_mods || height == 0 { SW_HIDE } else { SW_SHOWNA });
-        let top = self.flap_top();
-        for (h, x, y, wide, tall) in [
-            (self.c.range_caption, 31, 17, 278, 21),
-            (self.c.range_min_label, 36, 41, 27, 23),
-            (self.c.range_min, 68, 40, 67, 26),
-            (self.c.range_max_label, 157, 41, 29, 23),
-            (self.c.range_max, 188, 40, 65, 26),
-            (self.c.range_done, 350, 40, 59, 26),
-            (self.c.match_exact, 324, 17, 86, 21),
-            (self.c.match_broad, 324, 17, 86, 21),
-        ] {
-            if let Some(top) = top {
-                self.place(h, x, top + y, wide, tall);
-                SetWindowPos(
-                    h,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
-                );
+    }
+    fn row_group(&self, row:usize) -> usize {
+        let Some(f)=self.tooltip.get(row).and_then(|l|l.index).and_then(|i|self.filters.get(i)) else{return 7};
+        match Self::mod_priority(&f.id) {0|1=>1, 2=>2, 3..=9=>3, 10 if f.id.starts_with("rune.")=>4, 10=>5, _=>6}
+    }
+    fn row_gap(&self,row:usize) -> i32 {
+        if row == 0 { return 0; }
+        let group = self.row_group(row);
+        if self.row_group(row-1) == group { 0 } else {
+            match group {2=>4,3=>6,4=>11,5=>17,_=>16}
+        }
+    }
+    fn row_size(&self,row:usize) -> i32 {
+        self.row_gap(row) + if self.tooltip[row].text.chars().count()>55 {34}else{compact::MOD_ROW}
+    }
+    fn grouped_hidden_rows(&self) -> usize {
+        if !self.filters.iter().any(|f| f.id=="pseudo.pseudo_total_attributes"){return 0;}
+        self.tooltip.iter().filter(|l| l.index.is_some_and(|i| self.filters[i].id.starts_with("explicit.") && is_single_attribute(&l.text))).count()
+    }
+    fn cultivated_index(&self)->Option<usize>{self.filters.iter().position(|f| f.id.starts_with("misc_filters.mutated:"))}
+    pub(super) fn gear_condition(&self)->Option<&'static str>{
+        self.condition_index(CORRUPTION).map(|_| {
+            if self.item["Corrupted"]==true { "Corrupted" }
+            else if self.condition_index(MIRRORING).is_some() {"Mirrored"}
+            else {"Modifiable"}
+        })
+    }
+    pub(super) fn has_cultivated(&self)->bool {self.cultivated_index().is_some()}
+    pub(super) fn price_shape(&self) -> (i32,i32) {
+        let visible = self.compact_count();
+        let h=if visible>=10 {compact::HEIGHT} else if visible>=6 {981} else {865};
+        (if self.show_rail(){compact::WIDTH+compact::RAIL}else{compact::WIDTH}, h)
+    }
+    pub(super) fn show_rail(&self) -> bool {
+        self.filters.iter().any(|f|f.roll.is_some()) || self.can_relax_base() || self.has_cultivated()
+    }
+    pub(super) fn mod_origin(&self)->i32 {
+        compact::MOD_Y + if self.can_relax_base() || !self.unique_candidates().is_empty() || self.currency_stack().is_some() {24} else {0}
+    }
+    unsafe fn update_rail(&self) {
+        let mut slots=Vec::new();
+        let mut current=None;
+        let top=self.mod_top();
+        let mut y=self.sp(self.mod_origin());
+        for row in top..(top+self.mod_visible_count()).min(self.tooltip.len()) {
+            if let Some(i)=self.tooltip[row].index {
+                let logical=y+self.sp(self.row_gap(row));
+                if self.range_edit==Some(i) {current=Some(logical);}
+                slots.push((i,logical));
             }
-            let visible = editor
-                && top.is_some()
-                && (h != self.c.match_exact || self.broad)
-                && (h != self.c.match_broad || !self.broad);
-            ShowWindow(h, if visible { SW_SHOWNA } else { SW_HIDE });
+            y+=self.sp(self.row_size(row));
         }
-        self.place(self.c.offer_status, 158, l.source, 262, 19);
-        self.place(self.c.estimate, 20, l.source, 138, 19);
-        for h in [self.c.estimate, self.c.offer_status] {
-            ShowWindow(
-                h,
-                if self.price_advanced {
-                    SW_HIDE
-                } else {
-                    SW_SHOWNA
-                },
-            );
+        let on=self.show_rail();
+        self.layout_rail(&slots,on);
+        for (h,x) in [(self.c.range_min,475),(self.c.range_max,538)] {
+            if let Some(y)=current {MoveWindow(h,self.sp(x),y+self.sp(1),self.sp(58),self.sp(18),1);}
+            ShowWindow(h,if current.is_some(){SW_SHOWNA}else{SW_HIDE});
         }
-        self.place(self.c.currency, 20, l.controls, 123, 159);
-        self.place(self.c.purchase, 148, l.controls, 159, 159);
-        self.place(
-            GetDlgItem(self.root, PRICE_ADVANCED),
-            316,
-            l.controls,
-            105,
-            26,
-        );
+    }
+    pub(super) unsafe fn layout_price(&self) {
+        self.layout_price_at(None);
+    }
+
+    unsafe fn layout_price_at(&self,wanted:Option<usize>) {
+        let w=compact::WIDTH;
+        let list=self.c.tooltip;
+        let rows=self.mod_visible_count();
+        let initial=wanted.unwrap_or_else(||self.mod_top()).min(self.tooltip.len().saturating_sub(rows));
+        let top=match self.editing_mod_row(){Some(row) if row<initial||row>=initial+rows=>row.saturating_sub(rows.saturating_sub(1)),_=>initial};
+        let place=|start:usize| {
+            let h=(start..(start+rows).min(self.tooltip.len())).map(|i|self.sp(self.row_size(i))).sum::<i32>();
+            MoveWindow(list,self.sp(compact::MARGIN),self.sp(self.mod_origin()),self.sp(w-compact::MARGIN*2),h,1);
+            h
+        };
+        let mut height=place(top);
+        if self.mod_top()!=top {SendMessageW(list, LB_SETTOPINDEX,top,0);}
+        // Windows may move LB_GETTOPINDEX to keep the last item visible
+        // during resize. Reconcile the actual top and variable row heights.
+        for _ in 0..3 {
+            let actual=self.mod_top();
+            let size=(actual..(actual+rows).min(self.tooltip.len())).map(|i|self.sp(self.row_size(i))).sum::<i32>();
+            if size==height {break;}
+            height=place(actual);
+            SendMessageW(list,LB_SETTOPINDEX,actual,0);
+        }
+        self.publish_mod_ink();
+        ShowWindow(list, if self.folded_mods || height==0 {SW_HIDE}else{SW_SHOWNA});
+        let l=self.price_layout();
+        let (desired,_)=self.price_shape();
+        let ww=self.sp(desired);
+        let hh=self.sp(self.view_size.1);
+        if let Some(r)=crate::window_surface::root_rect(self.root) && r.right-r.left!=ww {
+            let x=self.price_work_area.map(|a|r.left.min(a.right-ww).max(a.left)).unwrap_or(r.left);
+            SetWindowPos(self.root,null_mut(),x,r.top,ww,hh,SWP_NOZORDER|SWP_NOACTIVATE);
+        }
+        let body=CreateRectRgn(0,0,self.sp(w),hh);
+        let header=CreateRectRgn(self.sp(w),0,ww,self.sp(39));
+        CombineRgn(body,body,header,RGN_OR);
+        DeleteObject(header);
+        if self.show_rail() {
+            let rail=CreateRectRgn(self.sp(w),self.sp(138),ww,self.sp(l.card_bottom-35));
+            CombineRgn(body,body,rail,RGN_OR);
+            DeleteObject(rail);
+        }
+        if SetWindowRgn(self.root,body,1)==0{DeleteObject(body);}
+        for field in [self.c.range_caption,self.c.range_min_label,self.c.range_max_label,self.c.range_done,self.c.match_exact,self.c.match_broad,self.c.offer_status,self.c.estimate,self.c.fold,self.c.selected_count] {
+            ShowWindow(field,SW_HIDE);
+        }
+        self.update_rail();
+        let rarity=GetDlgItem(self.root,BASE_RARITY);
+        let kind=self.rarity_choice.unwrap_or(if self.item["Magic"]==true{"magic"}else if self.item["Rare"]==true{"rare"}else{"normal"});
+        self.place(rarity,475,156,122,20);
+        show(rarity,&format!("{}{}                ⌄",kind[0..1].to_uppercase(),&kind[1..]));
+        ShowWindow(rarity,if self.can_relax_base(){SW_SHOWNA}else{SW_HIDE});
+        let select=GetDlgItem(self.root,BASE_SELECT);
+        self.place(select,150,156,170,20);
+        show(select,&format!("Item Rarity: {}{}",&kind[0..1].to_uppercase(),&kind[1..]));
+        ShowWindow(select,if self.can_relax_base(){SW_SHOWNA}else{SW_HIDE});
+        if !self.unique_candidates().is_empty(){self.place(GetDlgItem(self.root,PICK_UNIQUE),106,155,260,23);}
+        self.place(GetDlgItem(self.root,PIN),266,8,24,24);
+        self.place(GetDlgItem(self.root,BCLOSE),428,8,23,24);
+        self.place(GetDlgItem(self.root,PRICE_ADVANCED),395,8,26,24);
+        self.place(GetDlgItem(self.root,CRITERIA_REVIEW),22,139,242,18);
+        self.place(GetDlgItem(self.root,CLEAR_ITEM_FILTERS),329,139,119,18);
+        self.show_criteria_count();
+        let connect=GetDlgItem(self.root,CONNECT_ACCOUNT);
+        self.place(connect,474,4,110,30);
+        ShowWindow(connect, if self.show_rail(){SW_SHOWNA}else{SW_HIDE});
+        self.place(GetDlgItem(self.root,ALL_MODS),105,l.hidden+2,260,23);
+        self.place(GetDlgItem(self.root,MODS_UP),393,l.hidden+2,23,23);
+        self.place(GetDlgItem(self.root,MODS_DOWN),417,l.hidden+2,23,23);
+        let mutated=GetDlgItem(self.root,CULTIVATED);
+        self.place(mutated,475,l.condition,122,99);
+        if let Some(i)=self.cultivated_index() {
+            let actual = self.item["Mods"][i]["Id"].as_str().is_some_and(|id|id.ends_with(":true"));
+            let value = usize::from(self.filters[i].id.ends_with(":true") != actual)+1;
+            SendMessageW(mutated,CB_SETCURSEL,if self.filters[i].enabled { value }else{0},0);
+            ShowWindow(mutated,SW_SHOWNA);
+        } else {ShowWindow(mutated,SW_HIDE);}
+        let modifiable=GetDlgItem(self.root,MODIFIABLE);
+        if let Some(label)=self.gear_condition() {
+            self.place(modifiable,176,l.condition+if self.has_cultivated(){25}else{0},118,22);
+            show(modifiable,label);
+            ShowWindow(modifiable,SW_SHOWNA);
+        } else {ShowWindow(modifiable,SW_HIDE);}
+        self.place(self.c.currency,18,l.controls,139,159);
+        self.place(self.c.purchase,164,l.controls,144,159);
+        self.place(self.c.listed,315,l.controls,137,208);
+        let options=self.price_profiles();
+        for (i,profile) in options.iter().enumerate(){
+            let c=GetDlgItem(self.root,PROFILE_FIRST+i as i32);
+            let edges=if options.len()==3{[30,166,304,440,440]}else{[107,241,361,361,361]};
+            self.place(c,edges[i],l.profile+5,edges[i+1]-edges[i]-5,24);
+            show(c,&format!("{} {}",if *profile==self.profile{"◈"}else{"◇"},profile.name()));
+        }
+        self.place(self.c.more,18,self.view_size.1-25,94,24);
+        self.place(self.c.status,116,self.view_size.1-21,334,19);
+        self.place(GetDlgItem(self.root,BOPEN),102,l.source,262,26);
+        let check=GetDlgItem(self.root,BCHECK);
+        if !self.fixture {
+            ShowWindow(check,SW_HIDE);
+        } else if !self.offer_opt_in_pending {
+            self.place(check,389,l.source,63,26);
+        } else {
+            self.place(check,292,l.source,160,26);
+            self.place(GetDlgItem(self.root,BOPEN),46,l.source,240,26);
+        }
         // Advanced takes over the ledger region; offer rows/scroll stay intact.
         for (h, x, y, width, height) in [
             (self.c.advanced_heading, 20, l.header, 220, 25),
-            (self.c.age_caption, 25, l.table + 3, 86, 23),
-            (self.c.listed, 112, l.table + 3, 132, 159),
+            (self.c.age_caption, 25, l.table + 3, 212, 23),
             (GetDlgItem(self.root, SELLERS), 253, l.table + 3, 163, 26),
             (
                 GetDlgItem(self.root, ITEM_PRESET),
@@ -744,6 +1079,7 @@ impl App {
                 196,
                 26,
             ),
+            (GetDlgItem(self.root, PRICE_ORDER), 235, l.table + 72, 186, 26),
             (
                 GetDlgItem(self.root, CORRUPTION),
                 20,
@@ -783,19 +1119,19 @@ impl App {
             w - compact::MARGIN * 2,
             compact::HEADER_H,
         );
-        let row_px = self.sp(compact::OFFER_H);
+        let row_px = self.sp(compact::OFFER_H).max(1);
         self.place(
             self.c.table,
             compact::MARGIN,
             l.table,
-            w - compact::MARGIN * 2,
+            w - compact::MARGIN * 2 - 6,
             l.table_height(),
         );
         self.place(
             self.c.details,
             compact::MARGIN,
             l.table,
-            w - compact::MARGIN * 2,
+            w - compact::MARGIN * 2 - 6,
             l.table_height(),
         );
         let mut client: RECT = std::mem::zeroed();
@@ -807,7 +1143,9 @@ impl App {
         } else {
             2
         };
-        let rows = ((self.sp(l.table_height()) - edge) / row_px).max(1);
+        let reserve=0;
+        let rows = ((self.sp(l.table_height()-reserve) - edge) / row_px).max(1);
+        ShowWindow(self.c.status, if self.offers.is_empty() || self.cursor.is_some() || self.recovery.is_some(){SW_SHOWNA}else{SW_HIDE});
         // Place the actual Win32 border around complete rows, not a trailing sliver.
         for h in [self.c.table, self.c.details] {
             SetWindowPos(
@@ -815,11 +1153,13 @@ impl App {
                 null_mut(),
                 0,
                 0,
-                self.sp(w - compact::MARGIN * 2),
+                self.sp(w - compact::MARGIN * 2-6),
                 rows * row_px + edge,
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        let track=GetDlgItem(self.root,MARKET_TRACK);
+        self.place(track,446,l.table,7,l.table_height().max(1));
         self.place(self.c.no_offers, 30, l.table + 16, w - 60, 40);
         self.place(self.c.preview_name, 24, l.header + 2, w - 153, 21);
         self.place(self.c.offer_details, w - 119, l.header, 102, 23);
@@ -833,32 +1173,29 @@ impl App {
         self.tooltip.iter().position(|row| row.index == Some(index))
     }
 
+    fn count_in_budget(&self, max: usize, start: usize, limit: i32)->usize {
+        let mut sum=0;
+        (start..self.tooltip.len().min(start+max)).take_while(|&i| {
+            sum += self.row_size(i); sum <= limit
+        }).count()
+    }
+    fn compact_count(&self) -> usize {
+        let available=self.tooltip.len().saturating_sub(self.grouped_hidden_rows());
+        self.count_in_budget(available.min(compact::COMPACT_MODS), 0, 340)
+    }
     fn mod_visible_count(&self) -> usize {
-        if self.folded_mods {
-            return 0;
-        }
-        let capacity = match self.editing_mod_row() {
-            Some(0) => 1,
-            Some(_) => compact::EDIT_MODS,
-            None if self.all_mods && !self.price_advanced => compact::EXPANDED_MODS,
-            None => compact::COMPACT_MODS,
-        };
-        self.tooltip.len().min(capacity)
+        if self.folded_mods {return 0;}
+        if self.all_mods && !self.price_advanced {
+            self.count_in_budget(compact::EXPANDED_MODS, 0, 399)
+        } else {self.compact_count()}
     }
 
     pub(super) fn price_layout(&self) -> compact::Layout {
-        compact::Layout::with_rows(
-            self.folded_mods,
-            self.editing_mod_row().is_some(),
-            self.mod_visible_count() as i32,
-        )
+        let rows=self.mod_visible_count();
+        let top=if self.c.tooltip.is_null(){0}else{unsafe{self.mod_top()}}.min(self.tooltip.len().saturating_sub(rows));
+        let total=(top..top+rows).map(|i|self.row_size(i)).sum();
+        compact::Layout::evaluate(self.mod_origin(),total,self.tooltip.len()>self.compact_count(),self.has_cultivated(),self.gear_condition().is_some(),!self.price_profiles().is_empty(),self.view_size.1)
     }
-
-    pub(super) fn flap_top(&self) -> Option<i32> {
-        self.editing_mod_row()?;
-        Some(compact::MOD_Y + self.price_layout().mod_height)
-    }
-
     unsafe fn mod_top(&self) -> usize {
         SendMessageW(self.c.tooltip, LB_GETTOPINDEX, 0, 0).max(0) as usize
     }
@@ -869,13 +1206,10 @@ impl App {
             .len()
             .saturating_sub(self.mod_visible_count().max(1));
         let view = wanted.min(max);
-        if self.mod_top() != view {
-            SendMessageW(self.c.tooltip, LB_SETTOPINDEX, view, 0);
-        }
-        // LB_SETTOPINDEX may synchronously paint or shift cached pixels.
-        // Keep an asynchronous repaint after the handler's model changes, too.
+        // Resize the viewport *for* the destination slice before setting
+        // LB_SETTOPINDEX so Win32 does not clamp to the old page geometry.
+        self.layout_price_at(Some(view));
         InvalidateRect(self.c.tooltip, null(), 1);
-        self.update_mod_navigation();
     }
 
     unsafe fn update_mod_navigation(&self) {
@@ -884,15 +1218,12 @@ impl App {
         let top = self.mod_top();
         let visible = self.all_mods && rows != 0 && n > rows;
         let b = GetDlgItem(self.root, ALL_MODS);
-        show(
-            b,
-            &if self.all_mods && !self.folded_mods {
-                format!("Compact ({n})")
-            } else {
-                format!("All mods ({n})")
-            },
-        );
-        EnableWindow(b, (n > compact::COMPACT_MODS) as i32);
+        let capacity=self.compact_count();
+        show(b,&if self.all_mods && !self.folded_mods { "↕ Collapse Hidden Mods".to_owned() }
+            else {format!("⌄ Show {} Hidden Mods",n.saturating_sub(capacity))});
+        ShowWindow(b, if n>capacity{SW_SHOWNA}else{SW_HIDE});
+        for field in [self.c.fold,self.c.selected_count] {ShowWindow(field,SW_HIDE);}
+        EnableWindow(b,(n>capacity) as i32);
         for (id, on) in [(MODS_UP, top > 0), (MODS_DOWN, top + rows < n)] {
             let h = GetDlgItem(self.root, id);
             ShowWindow(h, if visible { SW_SHOWNA } else { SW_HIDE });
@@ -909,6 +1240,7 @@ impl App {
         } else {
             self.all_mods = !self.all_mods;
         }
+        self.set_mod_top(0);
         self.layout_price();
         self.update_filter_count();
         if changed {
@@ -922,6 +1254,10 @@ impl App {
         }
         if self.range_edit.is_some() {
             self.close_range();
+        }
+        if !self.all_mods && self.grouped_hidden_rows()>0 {
+            InvalidateRect(self.c.tooltip,null(),1);
+            return;
         }
         self.set_mod_top(self.mod_top().saturating_add_signed(delta));
     }
@@ -942,16 +1278,17 @@ impl App {
         } else {
             selected as usize
         };
+        let last=if !self.all_mods && self.grouped_hidden_rows()>0{count.saturating_sub(1)}else{self.tooltip.len()-1};
         let target = match key {
             VK_HOME => 0,
-            VK_END => self.tooltip.len() - 1,
+            VK_END => last,
             VK_UP => base.saturating_sub(1),
             VK_DOWN => base.saturating_add(1),
             VK_PRIOR => base.saturating_sub(count),
             VK_NEXT => base.saturating_add(count),
             _ => return,
         }
-        .min(self.tooltip.len() - 1);
+        .min(last);
         SendMessageW(list, LB_SETCURSEL, target, 0);
         self.set_mod_top(if target < top {
             target
@@ -976,7 +1313,7 @@ impl App {
         );
         ensure!(
             (root.right - root.left, root.bottom - root.top)
-                == (self.sp(compact::WIDTH), self.sp(compact::HEIGHT)),
+                == (self.sp(self.price_shape().0),self.sp(self.view_size.1)),
             "Price Check drifted from compact nominal dimensions"
         );
         let inside = |h: HWND| unsafe {
@@ -1014,18 +1351,13 @@ impl App {
         ensure!(
             list.bottom % row == 0
                 && full
-                    >= if self.all_mods && self.range_edit.is_none() {
-                        3
-                    } else {
-                        4
-                    },
+                    >= if self.all_mods {3}else{4},
             "Unexpected clipped offer row in {}px viewport (row={}px)",
             list.bottom,
             row
         );
         let visible_style = |h| GetWindowLongW(h, GWL_STYLE) as u32 & WS_VISIBLE != 0;
         for h in [
-            self.c.listed,
             self.c.advanced_heading,
             self.c.age_caption,
             GetDlgItem(self.root, SELLERS),
@@ -1043,24 +1375,27 @@ impl App {
             );
         }
         ensure!(
-            visible_style(self.c.currency) && visible_style(self.c.purchase),
+            visible_style(self.c.currency) && visible_style(self.c.purchase) && visible_style(self.c.listed),
             "Primary market controls must stay in view"
         );
         let trade = GetDlgItem(self.root, BOPEN);
         ensure!(inside(trade) && visible_style(trade) && IsWindowEnabled(trade) != 0
-            && window_text(trade) == "Open trade site",
+            && window_text(trade) == "Open on PoE Trade",
             "The official trade action must be available on the primary footer");
         let search = crate::window_surface::root_rect(GetDlgItem(self.root, BCHECK)).context("search action")?;
         let page = crate::window_surface::root_rect(self.c.more).context("page action")?;
         let open = crate::window_surface::root_rect(trade).context("official trade action")?;
-        ensure!(search.top == page.top && page.top == open.top &&
-            search.right < page.left && page.right < open.left,
-            "Search, paging and official trade buttons must not overlap");
+        ensure!(search.top == open.top && page.top > open.bottom &&
+            open.right < search.left, "Search and official trade link must share a row; paging is below the ledger");
         if self.price_advanced {
             ensure!(
                 !visible_style(self.c.table) && !visible_style(self.c.details),
                 "Advanced must not redraw across the ledger"
             );
+        }
+        for id in super::rail::visible_ids() {
+            let h=GetDlgItem(self.root,id);
+            anyhow::ensure!(inside(h),"Visible Min/Max field {id} was outside its work area");
         }
         let inline = (
             GetWindowLongW(self.c.range_min, GWL_STYLE) as u32 & WS_VISIBLE != 0,
@@ -1081,36 +1416,36 @@ impl App {
                 &mut r as *mut RECT as LPARAM,
             );
             ensure!(
-                r.top >= 0 && r.bottom <= end && r.bottom - r.top == self.sp(compact::MOD_ROW),
-                "The modified row must be fully visible just above the flap"
+                r.top >= 0 && r.bottom <= end && r.bottom - r.top == self.sp(self.row_size(row)),
+                "The modified row must be fully visible next to the rail"
             );
             let range =
                 crate::window_surface::root_rect(self.c.range_min).context("range anchor")?;
             let list =
                 crate::window_surface::root_rect(self.c.tooltip).context("mod list anchor")?;
             ensure!(
-                (range.top - list.top - r.top - self.sp(compact::MOD_ROW) - self.sp(40)).abs() <= 2,
-                "Range editor is not directly below its selected modifier"
+                (range.top - list.top - r.top - self.sp(self.row_gap(row)+1)).abs() <= 4 && range.left >= list.right,
+                "Range editors must sit directly across from their selected modifier"
             );
         }
         let region = CreateRectRgn(0, 0, 1, 1);
         ensure!(!region.is_null());
         let present = GetWindowRgn(self.root, region);
-        let cut = PtInRegion(region, root.right - root.left - 2, 2) == 0;
-        let body = PtInRegion(region, root.right - root.left - 2, self.sp(65)) != 0;
+        let body = PtInRegion(region, self.sp(300), self.sp(65)) != 0;
+        let sidebar = PtInRegion(region,self.sp(compact::WIDTH+5),self.sp(self.mod_origin()+10)) != 0;
+        let cut = PtInRegion(region,self.sp(compact::WIDTH+5),self.sp(89)) == 0;
         DeleteObject(region);
-        ensure!(
-            present != 0 && cut && body,
-            "The price surface has no actual clipped top-right corner"
-        );
+        ensure!(present != 0 && cut && body && (self.show_rail()==sidebar),
+                "Price frame or range rail geometry invalid");
         println!(
-            "Compact Price {}×{}, {} full offer slots; inline={}; work={}×{}",
+            "Compact Price {}×{}, {} full offer slots; inline={}; work={}×{}; dpi={:.6}",
             root.right - root.left,
             root.bottom - root.top,
             full,
             self.range_edit.is_some(),
             work.right - work.left,
-            work.bottom - work.top
+            work.bottom - work.top,
+            self.dpi
         );
         Ok(())
     }
@@ -1191,35 +1526,44 @@ impl App {
         self.invalidate();
     }
 
+    fn currency_stack(&self) -> Option<(u32, u32)> {
+        if self.item["Currency"] != true { return None; }
+        compact::stack_size(&self.raw_item)
+    }
+
     pub(super) unsafe fn update_price_reference(&self) {
-        let amount = if self.item["Currency"] == true && self.raw_item.contains("Stack Size:") {
-            let name = self.item["Name"]
-                .as_str()
-                .or_else(|| self.item["Base"].as_str())
-                .unwrap_or_default();
-            self.fresh_book()
-                .and_then(|b| b.quote(name, chrono::Utc::now()))
-                .filter(|q| q.fresh)
-                .map(|q| {
-                    format!(
-                        "poe.ninja estimate: {} per item",
-                        self.book.format(q.value, &self.settings.price_unit)
-                    )
-                })
+        show(self.c.estimate, if self.fixture { "SAMPLE LISTINGS" } else { "TRADE LISTINGS" });
+        let Some((amount, capacity)) = self.currency_stack() else { return; };
+        let name = self.item["Name"].as_str()
+            .or_else(|| self.item["Base"].as_str()).unwrap_or_default();
+        // A league-wide price table is not an offer. Keep it in the item
+        // header, never in the ledger of actual asks (which can differ).
+        let label = format!("Stack {amount}/{capacity}");
+        let note = if let Some(q) = self.fresh_book()
+            .and_then(|b| b.quote(name, chrono::Utc::now()))
+            .filter(|q| q.fresh && (q.value * f64::from(amount)).is_finite()) {
+            let unit = self.book.format(q.value, &self.settings.price_unit);
+            let total = self.book.format(q.value * f64::from(amount), &self.settings.price_unit);
+            let source = if self.fixture { "Sample" } else { "poe.ninja" };
+            if amount == 1 {
+                format!("{label} · {source} ~{unit} each · {}m", q.age_minutes)
+            } else {
+                format!("{label} · {source} ~{unit} each · ~{total} total · {}m", q.age_minutes)
+            }
+        } else if self.pricing.is_loading() {
+            format!("{label} · Checking poe.ninja…")
         } else {
-            None
+            format!("{label} · No recent poe.ninja estimate")
         };
-        show(
-            self.c.estimate,
-            &amount.unwrap_or_else(|| "LIVE LISTINGS".into()),
-        );
+        show(self.c.inspector_note, &note);
+        InvalidateRect(self.root, null(), 0);
     }
 
     unsafe fn fill_tooltip(&self) {
         let h = self.c.tooltip;
         for (i, line) in self.tooltip.iter().enumerate() {
             SendMessageW(h, LB_ADDSTRING, 0, w(&line.text).as_ptr() as isize);
-            SendMessageW(h, LB_SETITEMHEIGHT, i, self.sp(compact::MOD_ROW) as isize);
+            SendMessageW(h, LB_SETITEMHEIGHT, i, self.sp(self.row_size(i)) as isize);
         }
     }
 
@@ -1227,7 +1571,7 @@ impl App {
         self.filters
             .iter()
             .enumerate()
-            .filter(|(_, f)| f.enabled)
+            .filter(|(i, f)| f.enabled && self.searchable_filter(*i))
             .map(|(i, f)| {
                 let (low, high) = if self.range_edit == Some(i) {
                     (window_text(self.c.range_min), window_text(self.c.range_max))
@@ -1240,6 +1584,9 @@ impl App {
                     compact::bound(&high).map_err(|_| format!("Invalid maximum: {}", f.caption))?;
                 if matches!((lo,hi),(Some(a),Some(b)) if a>b) {
                     return Err(format!("Minimum exceeds maximum: {}", f.caption));
+                }
+                if f.roll.is_some() && lo.is_none() && hi.is_none() && numeric_property(&f.id) {
+                    return Err(format!("Enter a minimum or maximum for {}. Blank properties are not presence filters.",f.caption));
                 }
                 Ok(json!({"Id":f.id,"Min":lo,"Max":hi}))
             })
@@ -1315,8 +1662,10 @@ impl App {
         }
         self.layout_price();
         self.update_filter_count();
-        if (changed || !edit_only) && (self.market.is_some() || self.offer_window.is_some()) {
+        if (changed || !edit_only) && (self.market.is_some() || self.offer_window.is_some() || self.recovery.is_some()) {
             self.invalidate();
+        } else if changed || !edit_only {
+            self.refresh_comparison_matches();
         }
         if edit_only
             && self.range_edit.is_some()
@@ -1340,16 +1689,8 @@ impl App {
     }
 
     unsafe fn paint_match_mode(&self) {
-        // The label describes the current mode; click toggles the whole preset.
-        show(
-            self.c.match_exact,
-            if self.exact_base && self.can_relax_base() {
-                "Base −2% ›"
-            } else {
-                "Broad −10% ›"
-            },
-        );
-        show(self.c.match_broad, "Exact ›");
+        show(self.c.match_exact, "Set exact ›");
+        show(self.c.match_broad, "Broaden ›");
     }
 
     pub(super) unsafe fn preset(&mut self, id: i32) {
@@ -1360,7 +1701,17 @@ impl App {
             }
             self.range_edit = None;
         } else {
-            self.broad = id == PRESET_LOWER;
+            let target = if id == PRESET_LOWER { Profile::Broad } else { Profile::Exact };
+            // The flap action only changes the row being edited.
+            if let Some(i) = self.range_edit {
+                let f = &mut self.filters[i];
+                (f.low, f.high) = target.defaults(&self.item["Mods"][i], &f.id, f.roll, self.item["Unique"] == true);
+                self.read_range(i);
+                self.update_filter_count();
+                self.invalidate();
+                return;
+            }
+            self.profile = target;
             let bounds = self
                 .filters
                 .iter()
@@ -1381,6 +1732,126 @@ impl App {
         self.invalidate();
     }
 
+    pub(super) unsafe fn clear_item_filters(&mut self) {
+        // Clear explicit choices, including hidden criteria and hand-edited
+        // limits. Leave the item identity and three market controls intact.
+        self.range_edit=None;
+        self.rarity_choice=None;
+        self.preset_drafts=[None,None];
+        let defaults=self.filters.iter().enumerate()
+            .map(|(i,f)| {
+                let model=&self.item["Mods"][i];
+                let id=model["Id"].as_str().unwrap_or(&f.id).to_owned();
+                let bounds=self.prefill(model,&id,f.roll);
+                (id,bounds)
+            }).collect::<Vec<_>>();
+        for (f,(id,(lo,hi))) in self.filters.iter_mut().zip(defaults) {
+            f.id=id;
+            f.low=lo;
+            f.high=hi;
+            f.enabled=false;
+        }
+        self.update_rarity();
+        self.update_filter_count();
+        self.layout_price();
+        self.invalidate();
+    }
+
+    pub(super) unsafe fn visible_item_filters(&self) -> Vec<usize> {
+        let start=self.mod_top();
+        self.tooltip.iter().skip(start).take(self.mod_visible_count())
+            .filter_map(|l|l.index).collect()
+    }
+
+    unsafe fn item_filter_counts(&self)->(usize,usize){
+        let rows=self.visible_item_filters();
+        let mut n=0;
+        let mut hidden=0;
+        for (i,f) in self.filters.iter().enumerate().filter(|(_,f)| f.enabled){
+            n+=1;
+            if !rows.contains(&i) && !(f.id.starts_with("misc_filters.mutated:") || f.id.starts_with("misc_filters.corrupted:")) {
+                hidden+=1;
+            }
+        }
+        (n+usize::from(self.rarity_choice.is_some()),hidden)
+    }
+
+    unsafe fn show_criteria_count(&self){
+        let (n,hidden)=self.item_filter_counts();
+        let visible=GetDlgItem(self.root,CRITERIA_REVIEW);
+        let clear=GetDlgItem(self.root,CLEAR_ITEM_FILTERS);
+        let tag=if hidden>0{format!(" · {hidden} hidden")}else{String::new()};
+        show(visible,&format!("{n} active item filter{}{tag}  ›",if n==1{""}else{"s"}));
+        EnableWindow(clear,(n>0 || self.range_edit.is_some()) as i32);
+    }
+
+    unsafe fn criteria_text(&self) -> String {
+        let mut rows=Vec::new();
+        let pick=self.item["SelectedUnique"].as_str().or_else(||self.item["Name"].as_str());
+        let base=self.item["Base"].as_str();
+        let category=self.item["Category"].as_str();
+        let bracket=|v:Option<&str>|v.unwrap_or("—").to_owned();
+        if let Some(name)=pick.filter(|_|self.item["Unique"]==true) {
+            rows.push(format!("Unique: {name}"));
+        }
+        if self.exact_base && let Some(base)=base{
+            rows.push(format!("Base: {base}"));
+        } else if let Some(cat)=category{
+            rows.push(format!("Category: {cat}"));
+        }
+        let q=self.current_query();
+        if let Ok(q)=&q && let Some(r)=q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"].as_str() {
+            rows.push(format!("Rarity: {r}"));
+        }
+        if self.item["Unidentified"]==true && pick.is_none(){
+            rows.push("Unrevealed item: current search is by base, not by name.".into());
+        }
+        rows.push(format!("Market: {} · {} · {}",
+            window_text(self.c.currency),window_text(self.c.purchase),window_text(self.c.listed)));
+        rows.push(String::new());
+        let visible=self.visible_item_filters();
+        for (i,f) in self.filters.iter().enumerate().filter(|(_,f)|f.enabled) {
+            let source=self.tooltip.iter().find(|l|l.index==Some(i)).map(|s|s.text.as_str()).unwrap_or(f.caption.as_str());
+            let is_cultivated=f.id.starts_with("misc_filters.mutated:");
+            let is_corrupted=f.id.starts_with("misc_filters.corrupted:");
+            let is_state=is_cultivated || is_corrupted || f.id.starts_with("misc_filters.identified:") || f.id.starts_with("misc_filters.mirrored:");
+            let note=if visible.contains(&i)||is_corrupted||is_cultivated{""}else{" (hidden in the item panel)"};
+            if is_state {
+                let label=if is_cultivated{"Cultivated Vaal Unique"}
+                    else if is_corrupted{"Corrupted"}
+                    else if f.id.starts_with("misc_filters.identified:"){"Identified"}
+                    else{"Mirrored"};
+                rows.push(format!("{label}: {}{note}",if f.id.ends_with(":true"){"Yes"}else{"No"}));
+            } else if f.roll.is_some(){
+                let active=if self.range_edit==Some(i){(window_text(self.c.range_min),window_text(self.c.range_max))}else{(f.low.clone(),f.high.clone())};
+                let blank = if active.0.trim().is_empty() && active.1.trim().is_empty() {
+                    if numeric_property(&f.id) {"   (enter a limit)"}else{"   (presence only)"}
+                } else {""};
+                rows.push(format!("{source}{note}\r\n    Min {}   |   Max {}{blank}",bracket((!active.0.is_empty()).then_some(active.0.as_str())),bracket((!active.1.is_empty()).then_some(active.1.as_str()))));
+            } else {
+                rows.push(format!("{source}: present{note}"));
+            }
+        }
+        if !self.filters.iter().any(|f|f.enabled){
+            rows.push("No extra item filters. Item identity and market selections still apply.".into());
+        }
+        if let Err(e)=q{rows.push(format!("\r\nSearch paused: {e}"));}
+        rows.join("\r\n")
+    }
+    pub(super) unsafe fn toggle_criteria_review(&mut self) {
+        let on=!self.showing_criteria;
+        if self.price_advanced && on {self.toggle_price_advanced();}
+        if self.range_edit.is_some(){self.close_range();}
+        self.hide_offer_peek();
+        self.showing_raw=false;
+        self.full_offer=None;
+        self.showing_criteria=on;
+        self.paint_card_text();
+        if !self.fixture && GetForegroundWindow()==self.root && self.showing_criteria {
+            SetFocus(self.c.details);
+        }
+    }
+
     pub(super) unsafe fn update_filter_count(&self) {
         let n = self.tooltip.len();
         let count = self
@@ -1389,7 +1860,10 @@ impl App {
             .filter(|row| row.index.is_some_and(|i| self.filters[i].enabled))
             .count();
         self.update_condition_buttons();
-        show(self.c.selected_count, &format!("{count}/{n} selected"));
+        self.publish_style();
+        InvalidateRect(GetDlgItem(self.root,MODIFIABLE),null(),1);
+        show(self.c.selected_count, &format!("{count}/{n}"));
+        self.show_criteria_count();
         self.publish_mod_ink();
         self.update_mod_navigation();
         show(
@@ -1439,6 +1913,30 @@ impl App {
         }
     }
 
+    pub(super) unsafe fn set_cultivated(&mut self) {
+        let Some(i)=self.cultivated_index() else{return;};
+        let h=GetDlgItem(self.root,CULTIVATED);
+        let n=SendMessageW(h,CB_GETCURSEL,0,0);
+        let base=self.item["Mods"][i]["Id"].as_str().is_some_and(|id|id.ends_with(":true"));
+        let actual=if n==2 {!base}else{base};
+        let f=&mut self.filters[i];
+        let id=format!("misc_filters.mutated:{actual}");
+        if f.id==id && f.enabled==(n>0) {return;}
+        f.id=id;
+        f.enabled=n>0;
+        self.update_filter_count();
+        self.invalidate();
+    }
+
+    pub(super) fn flag_visible_label(&self)->Option<(&str,bool)> {
+        let i=self.cultivated_index()?;
+        Some((self.item["Mods"][i]["Caption"].as_str()?,self.filters[i].enabled))
+    }
+
+    pub(super) fn condition_on(&self)->bool {
+        self.condition_index(CORRUPTION).is_some_and(|i|self.filters[i].enabled)
+    }
+
     pub(super) unsafe fn toggle_condition(&mut self, id: i32) {
         if let Some(index) = self.condition_index(id) {
             self.filters[index].enabled = !self.filters[index].enabled;
@@ -1451,19 +1949,13 @@ impl App {
         if !self.price_advanced && self.range_edit.is_some() {
             self.close_range();
         }
+        self.hide_offer_peek();
         self.price_advanced = !self.price_advanced;
         if self.price_advanced {
             self.full_offer = None;
             self.showing_raw = false;
         }
-        show(
-            GetDlgItem(self.root, PRICE_ADVANCED),
-            if self.price_advanced {
-                "Back to lots"
-            } else {
-                "Advanced"
-            },
-        );
+        self.advanced_caption();
         self.layout_price();
         self.sync_page_button();
         if !self.fixture && GetForegroundWindow() == self.root {
@@ -1476,14 +1968,20 @@ impl App {
             self.toggle_price_advanced();
         }
         self.full_offer.take();
+        self.showing_criteria = false;
         self.showing_raw = !self.showing_raw;
         self.paint_card_text();
     }
 
     unsafe fn paint_card_text(&self) {
         let offer = self.full_offer.and_then(|i| self.offers.get(i));
-        let normal = offer.is_none() && !self.showing_raw && !self.price_advanced;
+        let normal = offer.is_none() && !self.showing_raw && !self.showing_criteria && !self.price_advanced;
         let detail = !normal && !self.price_advanced;
+        let track=GetDlgItem(self.root,MARKET_TRACK);
+        let mut ledger:RECT=std::mem::zeroed();
+        GetClientRect(self.c.table,&mut ledger);
+        let slots=ledger.bottom/self.sp(compact::OFFER_H).max(1);
+        ShowWindow(track,if normal && self.offer_rows.len()>slots as usize {SW_SHOWNA}else{SW_HIDE});
         for h in [self.c.table, self.c.offer_headers] {
             ShowWindow(h, if normal { SW_SHOWNA } else { SW_HIDE });
         }
@@ -1520,6 +2018,9 @@ impl App {
             }
             show(self.c.details, &lines.join("\r\n"));
             show(self.c.preview_name, &row.name);
+        } else if self.showing_criteria {
+            show(self.c.details,&self.criteria_text());
+            show(self.c.preview_name,"ACTIVE SEARCH CRITERIA");
         } else if self.showing_raw {
             show(
                 self.c.details,
@@ -1539,6 +2040,7 @@ impl App {
     }
 
     pub(super) unsafe fn show_selected_offer(&mut self, toggle: bool) {
+        self.hide_offer_peek();
         let Some(row) = self.offer_row_at(LB_GETCURSEL) else {
             return;
         };
@@ -1548,6 +2050,7 @@ impl App {
             Some(row.offer)
         };
         self.showing_raw = false;
+        self.showing_criteria = false;
         self.paint_card_text();
         if !self.fixture && self.full_offer.is_some() && GetForegroundWindow() == self.root {
             SetFocus(self.c.details);
@@ -1557,6 +2060,7 @@ impl App {
     pub(super) unsafe fn close_price_preview(&mut self) {
         self.full_offer = None;
         self.showing_raw = false;
+        self.showing_criteria = false;
         self.paint_card_text();
         if !self.fixture && GetForegroundWindow() == self.root {
             SetFocus(self.c.table);
@@ -1570,9 +2074,12 @@ impl App {
     }
 
     pub(super) unsafe fn price_escape(&mut self) {
+        if self.close_pinned_offer() {
+            return;
+        }
         if self.price_advanced {
             self.toggle_price_advanced();
-        } else if self.full_offer.is_some() || self.showing_raw {
+        } else if self.full_offer.is_some() || self.showing_raw || self.showing_criteria {
             self.close_price_preview();
         } else if self.range_edit.is_some() {
             self.close_range();
@@ -1586,18 +2093,279 @@ impl App {
 
     pub(super) unsafe fn set_offer_visible(&mut self, show_rows: bool) {
         self.expanded_body = show_rows;
-        self.paint_card_text();
+        self.layout_price();
         self.sync_page_button();
         if !show_rows {
-            show(self.c.no_offers, "Choose criteria and run a search.");
+            show(self.c.no_offers, if !self.tooltip.is_empty() {
+                "Choose criteria and run a search."
+            } else if self.item["Unidentified"] == true {
+                if self.unique_candidates().is_empty() {
+                    "Compare the base. The exact item is unknown."
+                } else if self.item["SelectedUnique"].is_string() {
+                    "Search the selected unique on this base."
+                } else { "Search the base or choose a unique above." }
+            } else if self.item["Unique"] == true {
+                "Compare this unique. No matching stat filters."
+            } else if self.currency_stack().is_some() {
+                "Search listings for individual asks, not a bulk exchange."
+            } else if self.can_relax_base() {
+                "No matching stats. Choose Crafting Base."
+            } else { "Search by item type." });
         }
         theme::redraw(self.root);
     }
 
+    unsafe fn advanced_caption(&self) {
+        let extra = CONDITIONS.iter().filter(|(id, _, _)| {
+            self.condition_index(*id).is_some_and(|i| self.filters[i].enabled)
+        }).count() + usize::from(self.collapse_seller) + usize::from(self.rarity_choice.is_some());
+        let text = if self.price_advanced { "Back to lots".to_owned() }
+            else if extra == 0 { "Advanced".to_owned() }
+            else { format!("Advanced ({extra})") };
+        show(GetDlgItem(self.root, PRICE_ADVANCED), &text);
+    }
+
+    pub(super) unsafe fn display_order(&self) {
+        show(GetDlgItem(self.root, PRICE_ORDER), if self.sort_by == crate::evaluate::SortBy::Price && self.high_first {
+            "Price: high to low"
+        } else { "Price: low to high" });
+        InvalidateRect(self.c.offer_headers, null(), 1);
+    }
+
+    pub(super) unsafe fn toggle_price_order(&mut self, key: crate::evaluate::SortBy) {
+        if self.price_advanced { self.toggle_price_advanced(); }
+        self.high_first = if self.sort_by == key { !self.high_first } else { key != crate::evaluate::SortBy::Price };
+        self.sort_by = key;
+        self.invalidate_results();
+        self.display_order();
+        self.refresh_after_action();
+    }
+
+    // A real zero-hit response can suggest one visible, reversible change.
+    // Never expand seller mode, item identity or corruption without consent.
+    pub(super) unsafe fn suggest_relaxation(&mut self) {
+        let age = SendMessageW(self.c.listed, CB_GETCURSEL, 0, 0);
+        let currency = SendMessageW(self.c.currency, CB_GETCURSEL, 0, 0);
+        let picked: Vec<_> = self.tooltip.iter().filter_map(|t| t.index)
+            .filter(|&i| self.filters[i].enabled).collect();
+        let (change, message) = if age > 0 {
+            (Relax::Age(age as usize), format!("Clear the limit: {}.", AA[age as usize]))
+        } else if currency > 0 {
+            (Relax::Currency(currency as usize), "Include all currencies.".into())
+        } else if let Some(&i) = picked.last().filter(|_| picked.len() > 1) {
+            let label = self.tooltip.iter().find(|t| t.index == Some(i)).unwrap();
+            // Do not suggest changing a criterion whose name will be clipped.
+            if label.text.chars().count() > 39 { return; }
+            (Relax::Modifier(i), format!("Remove: {}", label.text))
+        } else { return; };
+        self.recovery = Some(Recovery { change, applied: false });
+        show(self.c.no_offers, &format!("No matches. Broaden one filter?\r\n{message}"));
+        self.sync_page_button();
+    }
+
+    pub(super) unsafe fn change_one_filter(&mut self) {
+        let Some(action) = self.recovery else { return };
+        if self.price_advanced || self.market.is_some() { return; }
+        self.range_edit = None;
+        let restored = action.applied;
+        match action.change {
+            Relax::Currency(old) | Relax::Age(old) => {
+                let combo = if matches!(action.change, Relax::Age(_)) { self.c.listed } else { self.c.currency };
+                SendMessageW(combo, CB_SETCURSEL, if restored { old } else { 0 }, 0);
+                self.listing_preference = Some(self.listing_options());
+            }
+            Relax::Modifier(i) => {
+                self.filters[i].enabled = restored;
+                self.update_filter_count();
+            }
+        }
+        self.layout_price();
+        self.invalidate();
+        if restored {
+            self.status("Filter restored. No search sent.");
+        } else {
+            self.recovery = Some(Recovery { applied: true, ..action });
+            self.sync_page_button();
+            show(self.c.no_offers, "One filter relaxed. Search again or undo.");
+            self.status("No search sent. Select Search listings to apply.");
+        }
+    }
+
     pub(super) unsafe fn sync_page_button(&self) {
-        let page = self.cursor.is_some() && !self.price_advanced;
+        self.advanced_caption();
+        if self.fixture && !self.offer_opt_in_pending {
+            show(GetDlgItem(self.root, BCHECK), if self.offer_window.is_some() {"Refresh"} else {"Search listings"});
+        }
+        let page = (self.cursor.is_some() || self.recovery.is_some()) && !self.price_advanced;
+        show(self.c.more, match self.recovery {
+            Some(Recovery { applied: true, .. }) => "Undo",
+            Some(_) => "Broaden",
+            None => "Next page",
+        });
         ShowWindow(self.c.more, if page { SW_SHOWNA } else { SW_HIDE });
-        EnableWindow(self.c.more, page as i32);
+        EnableWindow(self.c.more, (page && self.market.is_none()) as i32);
+    }
+
+    pub(super) unsafe fn verify_sword(&mut self) -> anyhow::Result<()> {
+        use anyhow::{ensure, Context};
+        ensure!(self.fixture && self.can_relax_base() && !self.exact_base);
+        self.command(PRESET_CLEAR, 0);
+        for (id, floor) in [("equipment_filters.dps", "600"),
+                            ("explicit.stat_1509134228", "150"),
+                            ("explicit.stat_1940865751", "60")] {
+            let index = self.filters.iter().position(|f| f.id == id).context("Sword criteria missing")?;
+            let row = self.tooltip.iter().position(|r| r.index == Some(index)).context("Hidden sword criterion")?;
+            self.toggle_tooltip(row, false);
+            self.toggle_tooltip(row, true);
+            show(self.c.range_min, floor);
+            show(self.c.range_max, "");
+            self.command(CLOSE_RANGE, 0);
+        }
+        SendMessageW(self.c.currency, CB_SETCURSEL, 1, 0);
+        self.command(CURRENCY, CBN_SELCHANGE as usize);
+        self.clear_offers(); // Switch from generic transport to the synthetic sword page.
+        let q = self.current_query().map_err(anyhow::Error::msg)?;
+        let filters = &q["query"]["filters"];
+        ensure!(q["query"]["status"]["option"] == "securable");
+        ensure!(filters["trade_filters"]["filters"]["price"]["option"] == "divine");
+        ensure!(filters["equipment_filters"]["filters"]["dps"]["min"].as_f64() == Some(600.0), "DPS floor");
+        let stats = q["query"]["stats"][0]["filters"].as_array().context("Physical mods missing")?;
+        for (id, floor) in [("explicit.stat_1509134228", 150.0), ("explicit.stat_1940865751", 60.0)] {
+            ensure!(stats.iter().any(|s| s["id"] == id && s["value"]["min"].as_f64() == Some(floor)
+                && s["value"].get("max").is_none()), "Min-only criterion {id}");
+        }
+        ensure!(self.market.is_none(), "Typing must not submit requests");
+        let listings = (0..8).map(|i| market::Listing {
+            name: format!("Sample {} · Ancestral Sword", i + 1),
+            price: [50., 55., 60., 72., 80., 82., 95., 100.][i],
+            currency: "divine".into(),
+            age: (chrono::Utc::now() - chrono::Duration::minutes(5 + 11 * i as i64)).to_rfc3339(),
+            account: Some(format!("Seller{:02}", i + 1)),
+            seller_state: Some(market::SellerState::Online),
+            required_level: Some(65),
+            total_dps: Some(632. + 15.8 * i as f64),
+            details: vec![format!("Physical Damage: {}-{}", 300+i*5, 500+i*15),
+                "Attacks per Second: 1.58".into(), "180% increased Physical Damage".into(),
+                "Adds 50 to 70 Physical Damage".into()],
+        }).collect();
+        self.add_offer_page(market::Results {
+            total: 8, available: 8, considered: 8, listings, ..Default::default()
+        });
+        self.set_mod_top(0);
+        self.show_selected_offer(false);
+        ensure!(window_text(self.c.details).contains("Adds 50 to 70 Physical Damage"));
+        self.price_escape();
+        ensure!(self.current_query().map_err(anyhow::Error::msg)? == q);
+        self.verify_compact_geometry()
+    }
+
+    pub(super) unsafe fn verify_stack(&mut self) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        ensure!(self.fixture);
+        use windows_sys::Win32::UI::WindowsAndMessaging::WS_VISIBLE;
+        for h in [self.c.fold, self.c.selected_count, GetDlgItem(self.root, ALL_MODS)] {
+            ensure!(GetWindowLongW(h, GWL_STYLE) as u32 & WS_VISIBLE == 0, "Empty mod list is not an action");
+        }
+        let original = std::mem::take(&mut self.book);
+        let now = chrono::Utc::now();
+        self.book.league = self.settings.league().into();
+        self.book.source_at = Some(now);
+        self.book.exchange(&json!({"core":{"primary":"chaos","rates":{}},
+            "items":[{"id":"chance","name":"Orb of Chance"}],
+            "lines":[{"id":"chance","primaryValue":2}]})).map_err(anyhow::Error::msg)?;
+        self.update_price_reference();
+        let summary = window_text(self.c.inspector_note);
+        ensure!(summary.contains("7/20") && summary.contains("2.00 c each") && summary.contains("14.00 c total"),
+            "Invalid price per unit or stack: {summary}");
+        ensure!(self.current_query().map_err(anyhow::Error::msg)?["query"]["type"] == "Orb of Chance");
+        ensure!(self.market.is_none() && self.offers.is_empty());
+        self.book.source_at = Some(now - chrono::Duration::minutes(99));
+        self.update_price_reference();
+        ensure!(window_text(self.c.inspector_note).contains("No recent"));
+        self.book.source_at = Some(now);
+        self.book.league = "Other".into();
+        self.update_price_reference();
+        ensure!(window_text(self.c.inspector_note).contains("No recent"));
+        self.book.league = self.settings.league().into();
+        self.update_price_reference();
+        self.book = original;
+        Ok(())
+    }
+
+    pub(super) unsafe fn verify_svalinn(&mut self) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        ensure!(self.fixture);
+        let row = self.tooltip.iter().position(|row| row.text.contains("Blocked Hits")).context("Missing Svalinn row")?;
+        let index = self.tooltip[row].index.context("No Svalinn edit index")?;
+        if !self.filters[index].enabled { self.toggle_tooltip(row, false); }
+        let q = self.current_query().map_err(anyhow::Error::msg)?;
+        let mods = q["query"]["stats"][0]["filters"].as_array().context("No selected mods")?;
+        ensure!(mods.iter().any(|m| m["id"] == self.filters[index].id && m["value"]["min"].is_null()
+            && m["value"]["max"].as_f64()==Some(2.0)), "Svalinn must allow 2% or lower");
+        ensure!(self.range_edit.is_none() && self.market.is_none(), "Row toggling must not open range or submit");
+        Ok(())
+    }
+
+    pub(super) unsafe fn verify_price_recovery(&mut self) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        ensure!(self.fixture);
+        let query = |app: &Self| app.current_query().map_err(anyhow::Error::msg);
+        let empty = |app: &mut Self| {
+            app.clear_offers();
+            app.add_offer_page(market::Results::default());
+        };
+        for failure in [market::MarketError::Blocked, market::MarketError::Wait(30),
+            market::MarketError::Network, market::MarketError::TooComplex] {
+            self.clear_offers();
+            let (tx, rx) = mpsc::channel();
+            self.market = Some(rx);
+            self.mark_offer_progress(false);
+            ensure!(window_text(self.c.offer_status) == "Searching…");
+            tx.send(Err(failure)).unwrap();
+            self.add_listing_results();
+            ensure!(self.market.is_none() && self.recovery.is_none()
+                && window_text(self.c.offer_status) == "Search unavailable");
+        }
+        for expected in ["Clear the limit", "Include all currencies", "Remove:"] {
+            let before = query(self)?;
+            empty(self);
+            ensure!(window_text(self.c.no_offers).contains(expected), "Missing {expected}: {}", window_text(self.c.no_offers));
+            ensure!(window_text(self.c.more) == "Broaden");
+            self.command(MORE_OFFERS, 0);
+            let after = query(self)?;
+            ensure!(before != after && before["query"]["status"] == after["query"]["status"]);
+            ensure!(self.market.is_none() && self.offers.is_empty() && window_text(self.c.more) == "Undo");
+            self.command(MORE_OFFERS, 0);
+            ensure!(query(self)? == before && self.market.is_none() && self.recovery.is_none());
+            empty(self);
+            self.command(MORE_OFFERS, 0);
+        }
+        let consent = self.settings.anonymous_listings;
+        self.settings.anonymous_listings = true;
+        self.command(PRICE_ORDER, 0);
+        ensure!(!self.offers.is_empty(), "Sorting must query the current filters");
+        self.clear_offers();
+        let sorted = query(self)?;
+        ensure!(sorted["sort"]["price"] == "desc" && self.market.is_none());
+        self.settings.anonymous_listings = false;
+        ensure!(self.price_accelerator(false) && self.offers.is_empty() && !self.settings.anonymous_listings);
+        self.settings.anonymous_listings = true;
+        ensure!(self.price_accelerator(true) && self.offers.is_empty());
+        ensure!(self.price_accelerator(false) && !self.offers.is_empty());
+        self.settings.anonymous_listings = consent;
+        self.command(UI_MODE, 0);
+        self.tray_action(tray::LAST_PRICE);
+        ensure!(matches!(self.mode, Mode::Price) && self.offers.is_empty() && self.cursor.is_none()
+            && self.market.is_none() && query(self)? == sorted, "Last Price Check must restore filters but not stale asks");
+        self.verify_compact_geometry()?;
+        self.command(PRESET_CLEAR, 0);
+        empty(self);
+        ensure!(self.recovery.is_none(), "No meaningless zero-mod rare search");
+        self.item_view(market::item(SVALINN_SAMPLE).map_err(anyhow::Error::msg)?, SVALINN_SAMPLE);
+        self.verify_svalinn()?;
+        empty(self);
+        ensure!(self.recovery.is_none(), "Never loosen the only selected mod");
+        Ok(())
     }
 
     pub(super) unsafe fn long_offer_fixture(&mut self, scrolled: bool) -> anyhow::Result<()> {
@@ -1607,7 +2375,7 @@ impl App {
         SendMessageW(combo, CB_SETCURSEL, 2, 0);
         let options = self.listing_options();
         anyhow::ensure!(matches!(options.currency, market::ListingCurrency::Exalted));
-        let source = (0..13)
+        let source = (0..22)
             .map(|i| market::Listing {
                 name: format!("Preview {} · Ancestral Sword", char::from(b'A' + i as u8)),
                 price: 72.0 + i as f64 * 17.0,
@@ -1633,18 +2401,39 @@ impl App {
                     "36% increased Critical Damage Bonus".into(),
                     "+4 to Level of all Melee Skills".into(),
                     "Anoint: Example".into(),
-                ],
+                ].into_iter().chain((0..45).map(|i|format!("Scroll proof text {}", i+1))).collect(),
             })
             .collect::<Vec<_>>();
         self.add_offer_page(market::Results {
-            total: 13,
-            available: 13,
-            considered: 13,
+            total: 22,
+            available: 22,
+            considered: 22,
             listings: source,
             ..Default::default()
         });
         let list = self.c.table;
-        anyhow::ensure!(SendMessageW(list, LB_GETCOUNT, 0, 0) == 13);
+        anyhow::ensure!(SendMessageW(list, LB_GETCOUNT, 0, 0) == 22);
+        if scrolled {
+            let track=GetDlgItem(self.root,MARKET_TRACK);
+            let mut tr:RECT=std::mem::zeroed();
+            anyhow::ensure!(GetClientRect(track,&mut tr)!=0 && tr.bottom>20);
+            let at=((tr.bottom-2) as isize)<<16|2;
+            SendMessageW(track,WM_LBUTTONDOWN,1,at);
+            SendMessageW(track,WM_LBUTTONUP,0,at);
+            let mut event:MSG=std::mem::zeroed();
+            let mut dispatched=0;
+            while PeekMessageW(&mut event,self.root,MARKET_SCROLL,MARKET_SCROLL,PM_REMOVE)!=0 {
+                anyhow::ensure!(event.lParam==track as LPARAM);
+                // The isolated fixture holds App; use precisely the handler
+                // that the production message loop dispatches.
+                self.market_track_scroll(event.wParam,track);
+                dispatched+=1;
+            }
+            // The enclosing render proof reveals the window later; test the
+            // track's dispatch now and the wheel in the visible fixture.
+            anyhow::ensure!(dispatched==2 && SendMessageW(list,LB_GETTOPINDEX,0,0)>0,"Offer track lost pointer input");
+            SendMessageW(list,LB_SETTOPINDEX,0,0);
+        }
         let bounds = |i| -> anyhow::Result<RECT> {
             let mut r: RECT = std::mem::zeroed();
             anyhow::ensure!(
@@ -1654,7 +2443,8 @@ impl App {
             Ok(r)
         };
         let before = bounds(1)?;
-        let trade_before = self.current_trade_link().map_err(anyhow::Error::msg)?;
+        let query_before = self.current_query().map_err(anyhow::Error::msg)?;
+        let trade_before = self.current_trade_link();
         // Click an actual row (including its eye) through the production
         // subclass, without generating input on the user's desktop.
         let click = |i| -> anyhow::Result<()> {
@@ -1673,7 +2463,8 @@ impl App {
         let trade = GetDlgItem(self.root, BOPEN);
         anyhow::ensure!(GetWindowLongW(trade, GWL_STYLE) as u32 & WS_VISIBLE != 0
             && IsWindowEnabled(trade) != 0
-            && trade_before == self.current_trade_link().map_err(anyhow::Error::msg)?,
+            && query_before == self.current_query().map_err(anyhow::Error::msg)?
+            && trade_before == self.current_trade_link(),
             "Listing detail lost or changed the official trade link");
         for _ in 0..3 {
             SendMessageW(
@@ -1689,7 +2480,7 @@ impl App {
         );
         SendMessageW(self.c.details, EM_LINESCROLL, 0, -40);
         anyhow::ensure!(
-            SendMessageW(list, LB_GETCOUNT, 0, 0) == 13
+            SendMessageW(list, LB_GETCOUNT, 0, 0) == 22
                 && before.top == bounds(1)?.top
                 && before.bottom == bounds(1)?.bottom
         );
@@ -1765,11 +2556,10 @@ unsafe extern "system" fn tooltip_click(
                     hit & 65535,
                     &mut bounds as *mut RECT as LPARAM,
                 );
-                let row_px = theme::price_scale_px(compact::MOD_ROW);
-                if y >= bounds.top + row_px {
+                if y >= bounds.bottom || y<bounds.top {
                     return 0;
                 }
-                let m = if x >= price_ui::mod_range_x(r.right) {
+                let m = if x >= r.right - theme::price_scale_px(37) {
                     EDIT_TOOLTIP
                 } else {
                     tooltip_ui::TOGGLE_TOOLTIP
@@ -1793,6 +2583,27 @@ unsafe extern "system" fn tooltip_click(
     }
     DefSubclassProc(h, msg, wp, lp)
 }
+unsafe extern "system" fn price_sort_click(
+    h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize,
+) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        RemoveWindowSubclass(h, Some(price_sort_click), id);
+    } else if msg == WM_LBUTTONUP {
+        let mut r: RECT = std::mem::zeroed();
+        GetClientRect(h, &mut r);
+        let x = (lp as i16 as i32) * 400 / r.right.max(1);
+        let command = match x {
+            0..100 => PRICE_ORDER,
+            100..149 => METRIC_ORDER,
+            149..206 => QUALITY_ORDER,
+            313..400 => LISTED_ORDER,
+            _ => return 0,
+        };
+        PostMessageW(GetParent(h), WM_COMMAND, command as usize, h as LPARAM);
+        return 0;
+    }
+    DefSubclassProc(h, msg, wp, lp)
+}
 unsafe extern "system" fn offer_click(
     h: HWND,
     msg: u32,
@@ -1805,10 +2616,27 @@ unsafe extern "system" fn offer_click(
         WM_NCDESTROY => {
             RemoveWindowSubclass(h, Some(offer_click), id);
         }
+        WM_MOUSEMOVE => {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut track);
+            let mut rect: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut rect);
+            let hit = if (0..rect.right * 27 / 400).contains(&(lp as i16 as i32)) {
+                super::offer_peek::offer_at(h, lp)
+            } else { None };
+            PostMessageW(GetParent(h), OFFER_HOVER, hit.unwrap_or(usize::MAX), h as LPARAM);
+        }
+        0x02A3 | WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN if msg != WM_KEYDOWN || (wp != VK_RETURN as usize && wp != VK_SPACE as usize) => {
+            PostMessageW(GetParent(h), OFFER_HOVER, usize::MAX, h as LPARAM);
+        }
         WM_LBUTTONUP => {
-            let hit = SendMessageW(h, LB_ITEMFROMPOINT, 0, lp) as usize;
-            if hit >> 16 == 0 {
-                PostMessageW(GetParent(h), OFFER_PREVIEW, hit & 65535, h as LPARAM);
+            if let Some(hit) = super::offer_peek::offer_at(h, lp) {
+                PostMessageW(GetParent(h), OFFER_PREVIEW, hit, h as LPARAM);
             }
         }
         WM_KEYDOWN if wp == VK_RETURN as usize || wp == VK_SPACE as usize => {
@@ -1828,6 +2656,9 @@ pub(super) const ORO_SAMPLE: &str = "Item Class: Two Hand Swords\nRarity: Unique
 impl App {
     pub(super) unsafe fn unidentified_diamond_fixture(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(self.unique_candidates().len() >= 8);
+        let q = self.current_query().map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(q["query"]["filters"]["misc_filters"]["filters"]["identified"].is_null());
+        self.command(IDENTIFICATION, 0);
         let q = self.current_query().map_err(anyhow::Error::msg)?;
         anyhow::ensure!(q["query"]["filters"]["misc_filters"]["filters"]["identified"]["option"]=="false");
         anyhow::ensure!(q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"]=="unique");
@@ -1900,7 +2731,7 @@ impl App {
         };
         let e = stat(&exact).ok_or_else(|| anyhow::anyhow!("Expected exact fire affix"))?;
         anyhow::ensure!(
-            e["min"].as_f64() == Some(308.0) && e["max"].as_f64() == Some(308.0),
+            e["min"].as_f64() == Some(308.0) && e["max"].is_null(),
             "Exact bounds: {e}"
         );
         self.command(PRESET_LOWER, 0);
@@ -1958,6 +2789,7 @@ impl App {
         SendMessageW(self.c.tooltip, LB_SETTOPINDEX, 0, 0);
         SendMessageW(self.c.currency, CB_SETCURSEL, 2, 0);
         self.command(CURRENCY, CBN_SELCHANGE as usize);
+        self.clear_offers(); // The following custom fixture provides named sword offers.
         anyhow::ensure!(matches!(
             self.listing_options().currency,
             market::ListingCurrency::Exalted
@@ -2018,7 +2850,7 @@ pub(super) unsafe fn prove_mod_wheel(root: HWND, rare: bool) -> anyhow::Result<(
             let mut r: RECT = std::mem::zeroed();
             GetClientRect(list, &mut r);
             let height = r.bottom;
-            ensure!(height == a.sp(compact::MOD_ROW) * expected_rows as i32);
+            ensure!(height == (now..now+expected_rows).map(|i|a.sp(a.row_size(i))).sum::<i32>());
             ensure!(now + expected_rows <= count);
             for i in now..now + expected_rows {
                 ensure!(
@@ -2026,7 +2858,9 @@ pub(super) unsafe fn prove_mod_wheel(root: HWND, rare: bool) -> anyhow::Result<(
                         != LB_ERR as isize
                 );
                 ensure!(r.top >= 0 && r.bottom <= height);
-                ensure!(a.tooltip[i].index.is_some() && !a.tooltip[i].text.is_empty());
+                ensure!(!a.tooltip[i].text.is_empty() && (a.tooltip[i].index.is_some()
+                    || a.tooltip[i].text.ends_with(" · Not searchable")));
+
             }
             a.verify_compact_geometry()
         })
@@ -2059,7 +2893,14 @@ pub(super) unsafe fn prove_mod_wheel(root: HWND, rare: bool) -> anyhow::Result<(
         n >= if rare { 8 } else { 5 },
         "Wrong fixture; found only {n} mods"
     );
-    let rows = compact::COMPACT_MODS.min(n);
+    // Hidden cards now deliberately stay outside the wheel viewport until
+    // Show Hidden Mods is chosen. Exercise the expanded list in that state.
+    APP.with(|a| {
+        let mut slot=a.borrow_mut();
+        let g=slot.as_mut().unwrap();
+        if g.tooltip.len()>g.compact_count() {g.expand_mods();}
+    });
+    let rows = APP.with(|a| a.borrow().as_ref().unwrap().mod_visible_count());
     inspect(0, rows)?;
     // Walk both boundaries multiple times; never allow a blank final page.
     for i in 1..=n {
@@ -2098,7 +2939,7 @@ pub(super) unsafe fn prove_mod_wheel(root: HWND, rare: bool) -> anyhow::Result<(
     SendMessageW(list, WM_LBUTTONDOWN, 1, pos);
     SendMessageW(list, WM_LBUTTONUP, 0, pos);
     drain(EDIT_TOOLTIP)?;
-    inspect(range_row - 1, 2)?;
+    inspect(n-rows,rows)?;
     let min = GetDlgItem(root, MINIMUM);
     let max = GetDlgItem(root, MAXIMUM);
     let (original_min, original_max) = (window_text(min), window_text(max));
@@ -2138,18 +2979,90 @@ pub(super) unsafe fn prove_mod_wheel(root: HWND, rare: bool) -> anyhow::Result<(
         ALL_MODS as usize,
         GetDlgItem(root, ALL_MODS) as isize,
     );
-    let expanded = compact::EXPANDED_MODS.min(n);
-    inspect(n - expanded, expanded)?;
-    wheel(120)?;
+    let (changed_rows, expanded_now, grouped) = APP.with(|a| {
+        let a=a.borrow();
+        let g=a.as_ref().unwrap();
+        (g.mod_visible_count(),g.all_mods,g.grouped_hidden_rows()>0)
+    });
+    // The Show/Collapse control intentionally returns to the first row.
+    // Count the real height-budgeted full rows, not the theoretical cap.
+    inspect(0, changed_rows)?;
+    let scroll_limit=if grouped && !expanded_now {0}else{n-changed_rows};
     wheel(-120)?;
-    inspect(n - expanded, expanded)?;
+    inspect(scroll_limit.min(2),changed_rows)?;
+    wheel(120)?;
+    inspect(0,changed_rows)?;
+    let expanded=rows.max(changed_rows);
     ensure!(
         SendMessageW(offer_control, LB_GETCOUNT, 0, 0) == offer_count,
         "Changing visible mods must not discard loaded offers"
     );
     println!(
-        "Real repeated mod wheel/keyboard at both bounds, {} checked mod rows, {} expanded rows, exact late flap and signed values verified",
+        "Real repeated mod wheel/keyboard at both bounds, {} checked mod rows, {} expanded rows, aligned range rail and signed values verified",
         n, expanded
     );
     Ok(())
+}
+
+fn is_single_attribute(raw: &str)->bool {
+    let low=clean_mod_caption(raw).to_ascii_lowercase();
+    ["to strength","to dexterity","to intelligence"].iter().any(|suffix|low.ends_with(suffix) && !low.contains(" per ") && !low.contains("increased"))
+}
+fn clean_mod_caption(text:&str)->String {
+    let mut out=String::with_capacity(text.len());
+    let mut rest=text;
+    while let Some((a,b))=rest.split_once('(') {
+        let Some((between,tail))=b.split_once(')') else {break;};
+        if matches!(between,"augmented"|"rune"|"implicit"|"fractured") {
+            out.push_str(a.trim_end());
+        } else if between.contains('-') && between.chars().all(|c| c.is_ascii_digit()||c=='.'||c=='-'||c==' '){
+            out.push_str(a);
+        } else {
+            out.push_str(a); out.push('(');out.push_str(between);out.push(')');
+        }
+        rest=tail;
+    }
+    out.push_str(rest);
+    out.trim().to_owned()
+}
+
+unsafe extern "system" fn track_input(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM,id:usize,_:usize)->LRESULT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture,SetCapture,ReleaseCapture};
+    if msg==WM_NCDESTROY {RemoveWindowSubclass(h,Some(track_input),id);}
+    if msg==WM_PAINT || msg==WM_PRINTCLIENT || msg==WM_ERASEBKGND {
+        if msg==WM_PAINT {
+            let mut ps:PAINTSTRUCT=std::mem::zeroed();
+            BeginPaint(h,&mut ps);EndPaint(h,&ps);
+        }
+        return 1; // Painted by the shared ledger underlay.
+    }
+    if matches!(msg,WM_LBUTTONDOWN|WM_LBUTTONUP) || (msg==WM_MOUSEMOVE && GetCapture()==h) {
+        if msg==WM_LBUTTONDOWN{SetCapture(h);}
+        let mut r:RECT=std::mem::zeroed();
+        GetClientRect(h,&mut r);
+        let y=(lp>>16) as i16 as i32;
+        let unit=(10000*y.clamp(0,r.bottom.max(1))/r.bottom.max(1)) as usize;
+        PostMessageW(GetParent(h),MARKET_SCROLL,unit,h as LPARAM);
+        if msg==WM_LBUTTONUP{ReleaseCapture();}
+        return 0;
+    }
+    DefSubclassProc(h,msg,wp,lp)
+}
+impl App {
+    pub(super) unsafe fn market_track_scroll(&mut self,p:usize,h:HWND) {
+        if h!=GetDlgItem(self.root,MARKET_TRACK) || GetWindowLongW(h,GWL_STYLE) as u32 & WS_VISIBLE == 0{return;}
+        let mut ledger:RECT=std::mem::zeroed();
+        GetClientRect(self.c.table,&mut ledger);
+        let slots=(ledger.bottom/self.sp(compact::OFFER_H).max(1)) as usize;
+        let max=self.offer_rows.len().saturating_sub(slots);
+        let next=(p.min(10000)*max+5000)/10000;
+        SendMessageW(self.c.table,LB_SETTOPINDEX,next,0);
+        self.hide_offer_peek();
+        InvalidateRect(self.root,null(),0);
+    }
+}
+
+fn numeric_property(id:&str)->bool {
+    ["type_filters.","equipment_filters.","req_filters.","map_filters.","misc_filters."]
+        .iter().any(|section| id.starts_with(section)) && !id.contains(':')
 }

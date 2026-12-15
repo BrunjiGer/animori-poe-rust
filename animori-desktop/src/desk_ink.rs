@@ -147,6 +147,73 @@ impl Canvas {
         DeleteObject(clip as HGDIOBJ);
     }
 }
+/// Reuse the main-window word mark and licensed project glyph in Evaluate.
+pub(crate) unsafe fn price_nav(dc: HDC, scale: f64, width: i32, rail: bool) {
+    let w=(width as f64*scale).round() as i32;
+    let h=(39.0*scale).round() as i32;
+    if !price_tile(dc,0,0,w,h,0,if rail{"rail"}else{"base"},|off,d| {
+        price_nav_art(off,scale*d,width,rail);
+    }) {price_nav_art(dc,scale,width,rail);}
+}
+unsafe fn price_nav_art(dc: HDC, scale: f64, width: i32, rail: bool) {
+    let c=Canvas{dc,sx:scale as f32,sy:scale as f32};
+    c.rect(0,0,width,39,HEADER);
+    c.rect(0,38,width,39,0x6b5650);
+    c.poly(&[(18,10),(119,5),(115,28),(15,34)],PAPER);
+    c.label(23,9,"ANIMORI POE",16,INK,true,35);
+    c.label(141,12,"BLACK MARKET PRESS",11,TAUPE,false,0);
+    c.poly(&[(300,7),(386,7),(381,32),(295,32)],CRIMSON);
+    c.label(309,11,"Price Check",12,PAPER,false,0);
+    if rail {c.brand(width-13,19,9);}
+}
+struct PriceTile {size:(i32,i32), key:String, pixels:Vec<u32>}
+thread_local! {
+    static PRICE_ART: std::cell::RefCell<[Option<PriceTile>;4]> = const {
+        std::cell::RefCell::new([None,None,None,None])
+    };
+}
+/// Use the exact 2x box-resolve renderer from the desktop's Ink canvas for
+/// small opaque art tiles only. Controls and Edit HWNDs stay native and crisp.
+pub(crate) unsafe fn price_tile(dc:HDC,x:i32,y:i32,w:i32,h:i32,slot:usize,key:&str,draw:impl FnOnce(HDC,f64)) -> bool {
+    if !(1..=1600).contains(&w)||!(1..=220).contains(&h)||slot>3{return false;}
+    PRICE_ART.with(|c| {
+        let Ok(mut cache)=c.try_borrow_mut() else{return false;};
+        let f=&mut cache[slot];
+        if !f.as_ref().is_some_and(|t| t.size==(w,h)&&t.key==key) {
+            let off=CreateCompatibleDC(dc);
+            if off.is_null(){return false;}
+            let info=bitmap_info(w*2,h*2);
+            let mut b=std::ptr::null_mut();
+            let bm=CreateDIBSection(off,&info,DIB_RGB_COLORS,&mut b,std::ptr::null_mut(),0);
+            if bm.is_null()||b.is_null(){
+                if !bm.is_null(){DeleteObject(bm as _);}
+                DeleteDC(off);
+                return false;
+            }
+            let old=SelectObject(off,bm as _);
+            if old.is_null()||old as isize == -1 {DeleteObject(bm as _);DeleteDC(off);return false;}
+            draw(off,2.0);
+            GdiFlush();
+            let pixels=resolve_2x(std::slice::from_raw_parts(b.cast(),(w*h*4) as usize),w as usize,h as usize);
+            SelectObject(off,old); DeleteObject(bm as _); DeleteDC(off);
+            *f=Some(PriceTile{size:(w,h),key:key.into(),pixels});
+        }
+        let Some(tile)=f.as_ref()else{return false;};
+        SetDIBitsToDevice(dc,x,y,w as u32,h as u32,0,0,0,h as u32,tile.pixels.as_ptr().cast(),&bitmap_info(w,h),DIB_RGB_COLORS)!=0
+    })
+}
+pub(crate) unsafe fn price_stamp(dc:HDC,r:RECT,label:&str,scale:f64,slot:usize,background:u32,fg:u32,sz:i32) {
+    let w=r.right-r.left;let h=r.bottom-r.top;
+    if !price_tile(dc,r.left,r.top,w,h,slot,label,|off,d| {
+        let c=Canvas{dc:off,sx:1.,sy:1.};
+        c.rect(0,0,w*2,h*2,background);
+        let c=Canvas{dc:off,sx:(scale*d) as f32,sy:(scale*d) as f32};
+        c.label(0,1,label,sz,fg,true,0);
+    }) {
+        let c=Canvas{dc,sx:scale as f32,sy:scale as f32};
+        c.label((r.left as f64/scale).round() as i32,(r.top as f64/scale).round() as i32,label,sz,fg,true,0);
+    }
+}
 /// Paint in coordinate space shared with interactive controls. No application state or IO.
 
 #[derive(PartialEq)]

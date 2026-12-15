@@ -137,6 +137,7 @@ pub(super) struct FiltersUi {
     source_directory: Option<PathBuf>,
     download: HWND,
     pack_job: Option<mpsc::Receiver<Result<(u32, PathBuf), String>>>,
+    pack_source_at_start: Option<PathBuf>,
     source_fixture_dir: Option<tempfile::TempDir>,
     rows_hwnd: HWND,
     note: HWND,
@@ -351,13 +352,13 @@ pub(super) unsafe fn editorial_button(d: &DRAWITEMSTRUCT, font: HFONT, id: i32) 
         desk_ink::HEADER
     };
     price_ui::fill(d.hDC, r, background);
-    let label = if id == F_UPDATE {
-        "Update Sound Pack".into()
-    } else {
-        window_text(d.hwndItem)
-    };
+    let label = window_text(d.hwndItem);
     let mut rc = r;
-    let fg = if id == F_NAV || id == F_UPDATE {
+    // Before a source exists, Download is the only valid primary action.
+    // Keep its command ID and position stable when it becomes secondary.
+    let onboarding = id == F_DOWNLOAD
+        && GetWindowLongW(GetDlgItem(GetParent(d.hwndItem), F_UPDATE), GWL_STYLE) as u32 & WS_VISIBLE == 0;
+    let fg = if id == F_NAV || id == F_UPDATE || onboarding {
         let tone = if !enabled {
             0xa99083
         } else if pressed {
@@ -622,10 +623,10 @@ impl App {
         );
         self.filter_ui.note = self.label("", 80, 272, 808, 52);
         self.filter_ui.source = self.btn("Choose filter", F_SOURCE, 69, 478, 178);
-        self.filter_ui.download = self.btn("Download filter + sounds", F_DOWNLOAD, 253, 478, 167);
+        self.filter_ui.download = self.btn("Download filter + sounds", F_DOWNLOAD, 253, 478, 190);
         EnableWindow(self.filter_ui.download, self.filter_ui.pack_job.is_none() as i32);
-        self.btn("Browse…", F_BROWSE, 426, 478, 81);
-        self.btn("Folder…", F_FOLDER, 510, 478, 77);
+        self.btn("Browse…", F_BROWSE, 449, 478, 73);
+        self.btn("Folder…", F_FOLDER, 524, 478, 72);
         self.filter_ui.counter = self.label("", 603, 484, 62, 24);
         self.filter_ui.prev = self.btn("‹", F_PREV, 664, 473, 29);
         self.filter_ui.next = self.btn("›", F_NEXT, 694, 473, 29);
@@ -730,13 +731,20 @@ impl App {
             if input.is_some() {
                 "No explicit sound tiers in this filter. Update keeps the original rules and sounds."
             } else {
-                "Choose a local filter to see its assigned sounds."
+                "New here? Download filter + sounds. In PoE 2, select Animori Sound Pack - Official.\r\nAlready have a filter? Choose filter to edit its tier sounds in a separate copy."
             },
         );
         EnableWindow(
             self.filter_ui.update,
             (input.is_some() && self.filter_ui.work.is_some()) as i32,
         );
+        ShowWindow(self.filter_ui.update, if input.is_some() { SW_SHOWNA } else { SW_HIDE });
+        show(self.filter_ui.download, if self.filter_ui.pack_job.is_some() {
+            "Downloading..."
+        } else { "Download filter + sounds" });
+        InvalidateRect(self.filter_ui.download, null(), 0);
+        let has_overrides = self.official_overrides();
+        show(self.filter_ui.update, if has_overrides { "Apply my sounds" } else { "Update Sound Pack" });
         let selected = input
             .map(|source| {
                 if source.label.ends_with(" (account cache)") {
@@ -765,6 +773,14 @@ impl App {
         self.refresh_filter_scroll();
         self.publish_style();
         theme::redraw(self.root);
+    }
+
+    pub(super) unsafe fn verify_pack_onboarding(&self) -> Result<()> {
+        let visible = |h| GetWindowLongW(h, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+        ensure!(self.fixture && self.filter_ui.const_sample.is_none());
+        ensure!(visible(self.filter_ui.download) && !visible(self.filter_ui.update)
+            && window_text(self.filter_ui.download) == "Download filter + sounds");
+        Ok(())
     }
 
     pub(super) unsafe fn filter_pick(&mut self, h: HWND) {
@@ -923,8 +939,8 @@ impl App {
                     .unwrap()
                     .select_tier_sound(input, &row.id, &path)?;
                 self.filter_status(&format!(
-                    "{name} selected for {}. Update Sound Pack to apply.",
-                    row.label
+                    "{name} selected for {}. Use {} to save your copy.",
+                    row.label, if self.official_overrides() { "Apply my sounds" } else { "Update Sound Pack" }
                 ));
             }
             2 => {
@@ -934,7 +950,7 @@ impl App {
                     .unwrap()
                     .reset_tier_sound(&row.id)?;
                 self.filter_status(
-                    "Original sounds restored for this tier. Update Sound Pack to apply.",
+                    "Original sound selected for this tier. Save your copy to apply it.",
                 );
             }
             _ => (),
@@ -1327,6 +1343,14 @@ impl App {
         Ok(())
     }
 
+    fn official_overrides(&self) -> bool {
+        let Some(input) = self.filter_ui.const_sample.as_ref() else { return false; };
+        let Some(work) = self.filter_ui.work.as_ref() else { return false; };
+        input.source_path.as_deref().and_then(Path::file_name)
+            .is_some_and(|name| name.eq_ignore_ascii_case(crate::official_filter::FILE))
+            && self.filter_ui.rows.iter().any(|row| row.editable && work.tier_sound(&row.id).is_some())
+    }
+
     unsafe fn apply_filter(&mut self) -> Result<()> {
         let input = self
             .filter_ui
@@ -1373,7 +1397,8 @@ impl App {
             .context("No Animori Sound Pack workspace")?
             .install(&candidate, &dest)?;
         self.filter_ui.folder = Some(dest);
-        self.filter_status("Sound Pack updated. The previous copy is kept for rollback.");
+        let name = target.file_stem().unwrap_or_default().to_string_lossy();
+        self.filter_status(&format!("Saved your copy. Choose {name} in PoE 2, then reload it. The source is unchanged."));
         Ok(())
     }
 
@@ -1405,6 +1430,8 @@ impl App {
 
     unsafe fn begin_official_filter(&mut self) -> Result<()> {
         if self.filter_ui.pack_job.is_some() { return Ok(()); }
+        self.filter_ui.pack_source_at_start = self.filter_ui.const_sample.as_ref()
+            .and_then(|i| i.source_path.clone());
         if self.fixture {
             let Some(test) = self.filter_ui.test.as_ref() else { return Ok(()); };
             let (tx, rx) = mpsc::channel();
@@ -1443,14 +1470,29 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => Err("Filter download ended unexpectedly.".into()),
         };
         self.filter_ui.pack_job = None;
+        let old = self.filter_ui.pack_source_at_start.take();
         let status = match answer {
             Ok((v, path)) => {
-                if let Ok(input) = Input::local(&path) {
-                    if let Some(ws) = self.filter_ui.work.as_mut() {
-                        if ws.remember_source(&input).is_ok() { self.filter_ui.const_sample = Some(input); }
+                let now = self.filter_ui.const_sample.as_ref().and_then(|i| i.source_path.as_ref());
+                if old.as_ref() != now {
+                    format!("Installed v{v}. Kept the filter you selected while downloading.")
+                } else if let Ok(input) = Input::local(&path)
+                    && let Some(ws) = self.filter_ui.work.as_mut()
+                    && ws.remember_source(&input).is_ok()
+                {
+                    let saved = input.tiers().iter().any(|row| row.editable && ws.tier_sound(&row.id).is_some());
+                    if self.filter_ui.folder.is_none() {
+                        self.filter_ui.folder = path.parent().map(Path::to_owned);
                     }
+                    self.filter_ui.const_sample = Some(input);
+                    if saved {
+                        format!("Installed official v{v}. Your copy is unchanged. Use Apply my sounds to update it with your saved choices.")
+                    } else {
+                        format!("Installed v{v}. In PoE 2, choose Animori Sound Pack - Official, then reload it.")
+                    }
+                } else {
+                    format!("Installed v{v}. Could not load its tiers. Choose Animori Sound Pack - Official in PoE 2.")
                 }
-                format!("Installed v{v}. In PoE 2, choose Animori Sound Pack - Official.")
             }
             Err(error) => error,
         };
@@ -2011,7 +2053,9 @@ impl App {
             "Plain filter incorrectly invents tiers"
         );
         let path = dest.join("Animori Sound Pack - Official.filter");
-        ensure!(window_text(self.filter_ui.download) == "Download filter + sounds", "Download button unavailable");
+        ensure!(window_text(self.filter_ui.download) == "Download filter + sounds"
+            && GetWindowLongW(self.filter_ui.update, GWL_STYLE) as u32 & WS_VISIBLE != 0,
+            "Active source requires separate download and update actions");
         self.command(F_DOWNLOAD, BN_CLICKED as usize);
         ensure!(path.is_file()
             && dest.join("AnimoriOfficialSounds/v1/demo.mp3").is_file()
@@ -2019,6 +2063,37 @@ impl App {
             && self.filter_ui.rows.len() == 1
             && self.filter_ui.status.contains("Installed v1"), "Official download UI fixture failed: {}",self.filter_ui.status);
         ensure!(fs::read(&installed)? == before && fs::read(&hello)? == b"untouched", "Official pack changed local outputs");
+        SendMessageW(self.filter_ui.rows_hwnd, LB_SETCURSEL, 0, 0);
+        self.choose_tier(Some(1))?;
+        self.refresh_filter_rows(true);
+        self.command(F_UPDATE, 0);
+        let mine_v1 = fs::read_to_string(&installed)?;
+        ensure!(mine_v1.contains("AnimoriSounds/") && !mine_v1.contains("Exalted Orb"), "v1 override did not persist");
+        let new = crate::official_filter::fixture_version(&dest, 2)?;
+        let (tx, rx) = mpsc::channel();
+        self.filter_ui.pack_source_at_start = self.filter_ui.const_sample.as_ref().and_then(|i| i.source_path.clone());
+        tx.send(Ok(new.clone())).unwrap();
+        self.filter_ui.pack_job = Some(rx);
+        self.read_official_filter();
+        ensure!(self.filter_ui.status.contains("Apply my sounds")
+            && window_text(self.filter_ui.update) == "Apply my sounds"
+            && self.filter_ui.rows.len() == 2
+            && fs::read_to_string(&installed)? == mine_v1, "v2 must offer, not silently overwrite: {}", self.filter_ui.status);
+        self.command(F_UPDATE, 0);
+        let mine_v2 = fs::read_to_string(&installed)?;
+        ensure!(mine_v2.contains("AnimoriSounds/") && mine_v2.contains("Exalted Orb")
+            && mine_v2.contains("AnimoriOfficialSounds/v2/demo.mp3")
+            && !fs::read_to_string(&path)?.contains("AnimoriSounds/"), "v2 tier refresh lost old sound or altered official pack");
+        self.roll_back_filter()?;
+        ensure!(fs::read_to_string(&installed)? == mine_v1, "Previous personal copy failed to roll back");
+        self.filter_ui.pack_source_at_start = self.filter_ui.const_sample.as_ref().and_then(|i| i.source_path.clone());
+        self.select_local_filter(&source)?;
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(new)).unwrap();
+        self.filter_ui.pack_job = Some(rx);
+        self.read_official_filter();
+        ensure!(self.filter_ui.status.contains("Kept the filter") && self.filter_ui.work.as_ref().unwrap()
+            .tier_sound("x") == Some("Mine.wav"), "Slow download stole the user's new selection");
         self.filter_ui.test = None;
         Ok(())
     }

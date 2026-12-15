@@ -11,6 +11,14 @@ mod desk;
 mod filter_panel;
 #[path = "win_price.rs"]
 mod price_view;
+#[path = "win_offer.rs"]
+mod offer_peek;
+#[path = "win_rail.rs"]
+mod rail;
+#[path = "win_chrome.rs"]
+mod chrome;
+#[path = "win_reference.rs"]
+mod reference;
 #[path = "win_theme.rs"]
 mod theme;
 use std::{
@@ -29,10 +37,12 @@ use windows_sys::Win32::{
 };
 
 use crate::tray;
+use crate::evaluate::app_metric;
 const HIDE_LABELS: u32 = WM_APP + 21;
 const HIDEOUT: u32 = WM_APP + 22;
 const DISMISS_PRICE: u32 = WM_APP + 40;
 const OFFER_PREVIEW: u32 = WM_APP + 73;
+const OFFER_HOVER: u32 = WM_APP + 78;
 const TRAY_RETRY: usize = 91;
 const SCAN_WATCH: usize = 92;
 const PIN_WATCH: usize = 93;
@@ -118,6 +128,7 @@ struct PriceJob {
 #[derive(Default)]
 struct OfferWindow {
     rows: Vec<market::Listing>,
+    handoff: Option<market::Cursor>,
     total: usize,
     considered: usize,
     available: usize,
@@ -240,6 +251,7 @@ struct App {
     tooltip: Vec<crate::tooltip_ui::Line>,
     raw_item: String,
     showing_raw: bool,
+    showing_criteria: bool,
     full_offer: Option<usize>,
     sheet: desk::Sheet,
     visible_rewards: Vec<usize>,
@@ -248,6 +260,9 @@ struct App {
     store: Store,
     settings: Settings,
     ledger: Ledger,
+    // Volatile until the player presses Finish; never imported into other runs.
+    displayed_farm_run: Option<chrono::DateTime<chrono::Utc>>,
+    farm_draft: Option<(chrono::DateTime<chrono::Utc>, [String; 5])>,
     settings_valid: bool,
     ledger_valid: bool,
     mode: Mode,
@@ -264,6 +279,12 @@ struct App {
     offers: Vec<market::Listing>,
     offer_rows: Vec<price_ui::OfferRow>,
     offer_opt_in_pending: bool,
+    high_first: bool,
+    sort_by: crate::evaluate::SortBy,
+    offer_peek: Option<(HWND,usize)>,
+    fixture_attempts: usize,
+    rarity_choice: Option<&'static str>,
+    recovery: Option<price_view::Recovery>,
     price_generation: usize,
     price_focused: bool,
     price_presented: bool,
@@ -277,10 +298,10 @@ struct App {
     diag: Option<crate::diagnostics::Diagnostics>,
     book: crate::prices::Book,
     fixture: bool,
-    broad: bool,
+    profile: crate::evaluate::Profile,
     exact_base:bool,
     pinned_price:bool,
-    preset_drafts:[Option<(Vec<Filter>,bool)>;2],
+    preset_drafts:[Option<(Vec<Filter>,crate::evaluate::Profile)>;2],
     listing_preference:Option<market::ListingOptions>,
     last_selected: Option<usize>,
     tray: tray::Tray,
@@ -528,7 +549,16 @@ impl App {
     unsafe fn table_add(&self, text: &str) {
         SendMessageW(self.c.table, LB_ADDSTRING, 0, w(text).as_ptr() as LPARAM);
     }
+    unsafe fn save_farm_draft(&mut self) {
+        let Some(id) = self.displayed_farm_run.take() else { return; };
+        self.farm_draft = Some((
+            id,
+            [self.c.b, self.c.reward_name, self.c.reward_qty, self.c.c, self.c.d]
+                .map(|h| window_text(h))
+        ));
+    }
     unsafe fn reset(&mut self, title: &str) {
+        self.save_farm_draft();
         self.publish_style();
         for h in self.c.children.drain(..) {
             DestroyWindow(h);
@@ -560,7 +590,7 @@ impl App {
             }
         });
         let desired = if price {
-            (crate::compact_price::WIDTH,crate::compact_price::HEIGHT)
+            self.price_shape()
         } else if matches!(self.mode, Mode::Farm) {
             (550, 810)
         } else if matches!(self.mode, Mode::Filters) {
@@ -595,15 +625,7 @@ impl App {
         self.publish_style();
         let r = layout.rect;
         SetWindowPos(self.root, null_mut(), r.left,r.top,r.right-r.left,r.bottom-r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-        if price {
-            let (ww,hh)=(r.right-r.left,r.bottom-r.top);
-            let cut=self.sp(18);
-            let pts=[POINT{x:0,y:0},POINT{x:ww-cut,y:0},POINT{x:ww,y:cut},POINT{x:ww,y:hh},POINT{x:0,y:hh}];
-            let region=CreatePolygonRgn(pts.as_ptr(),pts.len() as i32,WINDING);
-            if !region.is_null() && SetWindowRgn(self.root,region,1)==0 {DeleteObject(region);}
-        } else {
-            SetWindowRgn(self.root,null_mut(),1);
-        }
+        SetWindowRgn(self.root,null_mut(),1);
         self.view_size
     }
     unsafe fn enter_idle(&mut self, interactive_fixture: bool) {
@@ -646,13 +668,21 @@ impl App {
         self.build_price(item, full);
     }
     unsafe fn invalidate(&mut self) {
+        self.sort_by = Default::default();
+        self.high_first = false;
+        self.display_order();
+        self.invalidate_results();
+    }
+    unsafe fn invalidate_results(&mut self) {
         self.clear_offers();
         self.clear_full_offer();
         SendMessageW(self.c.table, LB_RESETCONTENT, 0, 0);
         EnableWindow(self.c.more, 0);
         self.set_offer_visible(false);
         show(self.c.offer_status,"Criteria changed");
-        self.status("Criteria changed. Select Search listings to apply them.");
+        self.status(if self.fixture {
+            "Criteria changed. Press Enter to search."
+        } else { "Criteria changed. Use Open on PoE Trade." });
     }
     unsafe fn tray_action(&mut self, action: u32) {
         match action {
@@ -671,6 +701,11 @@ impl App {
                     crate::window_surface::reveal(self.root, false, None, !self.fixture);
                 }
             }
+            tray::LAST_PRICE if !self.raw_item.is_empty() => {
+                self.return_to = null_mut();
+                self.rebuild_price(true);
+                if !self.trap_close_without_tray && !self.fixture { self.present_price_surface(true); }
+            }
             tray::EXIT => PostQuitMessage(0),
             _ => (),
         }
@@ -681,19 +716,60 @@ impl App {
         if let Some(name) = item["SelectedUnique"].as_str() {
             item["Name"] = json!(name);
         }
-        market::query_with_options(&item,&fs,self.exact_base,self.listing_options())
+        let mut q = market::query_with_options(&item,&fs,self.exact_base,self.listing_options())?;
+        // Only the crafting profile carries its exact current rarity. The
+        // other modes compare finished gear by category, not by base.
+        if self.profile == crate::evaluate::Profile::Craft {
+            let rarity = if item["Magic"] == true { "magic" }
+                else if item["Rare"] == true { "rare" } else { "normal" };
+            q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"] = json!(rarity);
+        }
+        if let Some(rarity) = self.rarity_choice {
+            q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"] = json!(rarity);
+        }
+        q["sort"] = json!({(self.sort_by.field()): if self.high_first { "desc" } else { "asc" }});
+        Ok(q)
     }
     fn current_trade_link(&self) -> Result<String, String> {
         // Previewing a listing does not mutate the search criteria.
-        unsafe { self.current_query() }.and_then(|q| market::link(self.settings.league(), &q))
+        let q = unsafe { self.current_query()? };
+        let league = self.settings.league();
+        if !self.fixture && let Some(url) = self.offer_window.as_ref()
+            .and_then(|o| o.handoff.as_ref())
+            .and_then(|cursor| cursor.trade_url(league, &q, Instant::now()))
+        {
+            return Ok(url);
+        }
+        market::link(league, &q)
     }
     unsafe fn command(&mut self, id: i32, notice: usize) {
+        if rail::id_in_rail(id) { self.rail_input(id,notice); return; }
+        if matches!(self.mode,Mode::Price) && id==price_view::CULTIVATED && (notice==CBN_SELCHANGE as usize||notice==CBN_CLOSEUP as usize) {
+            self.set_cultivated();
+            return;
+        }
         if matches!(self.mode,Mode::Price)
             && [price_view::MINIMUM,price_view::MAXIMUM].contains(&id)
             && notice==EN_CHANGE as usize
         {
-            if self.save_range_fields() && (self.market.is_some()||self.offer_window.is_some()) {
+            if self.save_range_fields() && (self.market.is_some()||self.offer_window.is_some()||self.recovery.is_some()) {
                 self.invalidate();
+            }
+            return;
+        }
+        if matches!(self.mode, Mode::Price) &&
+            [price_view::PURCHASE,price_view::CURRENCY,price_view::LISTED].contains(&id) &&
+            (notice == CBN_SELCHANGE as usize || notice == CBN_CLOSEUP as usize)
+        {
+            // Arrowing through an open combo is not a committed selection.
+            // A mouse selection can notify twice: compare the complete state.
+            if notice == CBN_SELCHANGE as usize &&
+                SendMessageW(GetDlgItem(self.root, id), CB_GETDROPPEDSTATE, 0, 0)!=0 { return; }
+            let next = self.listing_options();
+            if self.listing_preference != Some(next) {
+                self.listing_preference=Some(next);
+                self.invalidate();
+                if id == price_view::CURRENCY { self.refresh_after_action(); }
             }
             return;
         }
@@ -738,6 +814,7 @@ impl App {
                         window_text(self.c.floor_unit),
                         window_text(self.c.exact),
                     ];
+                    let listings = SendMessageW(self.c.c, BM_GETCHECK, 0, 0);
                     let inperson = SendMessageW(self.c.person, BM_GETCHECK, 0, 0);
                     let hideout = SendMessageW(self.c.hideout, BM_GETCHECK, 0, 0);
                     self.build_settings();
@@ -750,6 +827,7 @@ impl App {
                     for (h, v) in [(self.c.floor_unit, &draft[4]), (self.c.exact, &draft[5])] {
                         SendMessageW(h, CB_SELECTSTRING, usize::MAX, w(v).as_ptr() as isize);
                     }
+                    SendMessageW(self.c.c, BM_SETCHECK, listings as usize, 0);
                     SendMessageW(self.c.person, BM_SETCHECK, inperson as usize, 0);
                     SendMessageW(self.c.hideout, BM_SETCHECK, hideout as usize, 0);
                 }
@@ -794,7 +872,16 @@ impl App {
                     s.hideout_shortcut =
                         SendMessageW(self.c.hideout, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                     if self.settings_valid && self.store.write_settings(&s).is_ok() {
+                        if self.settings.trade_in_person != s.trade_in_person || self.settings.league() != s.league() {
+                            self.listing_preference = None;
+                        }
                         if self.settings.league() != s.league() {
+                            self.raw_item.clear();
+                            self.item = Value::Null;
+                            self.filters.clear();
+                            self.preset_drafts = [None, None];
+                            self.card = None;
+                            self.tooltip.clear();
                             self.sheet = desk::Sheet::default();
                             self.latest_scan = None;
                             self.pricing.cancel_demand();
@@ -845,19 +932,34 @@ impl App {
             },
             Mode::Price => match id {
                 SHOW_DETAILS => self.toggle_raw(),
+                price_view::CRITERIA_REVIEW => self.toggle_criteria_review(),
+                price_view::CLEAR_ITEM_FILTERS => self.clear_item_filters(),
                 OFFER_DETAILS => self.close_price_preview(),
                 price_view::FOLD => self.toggle_mods(),
                 price_view::ALL_MODS => self.expand_mods(),
                 price_view::MODS_UP => self.scroll_mods(-1),
                 price_view::MODS_DOWN => self.scroll_mods(1),
                 price_view::PRICE_ADVANCED => self.toggle_price_advanced(),
+                price_view::MODIFIABLE => self.toggle_condition(price_view::CORRUPTION),
                 price_view::CORRUPTION | price_view::IDENTIFICATION | price_view::MIRRORING =>
                     self.toggle_condition(id),
                 price_view::SELLERS => self.toggle_sellers(),
                 price_view::ITEM_PRESET => self.toggle_item_preset(),
+                price_view::PROFILE_FIRST..=price_view::PROFILE_LAST => self.select_price_profile(id),
                 price_view::PICK_UNIQUE => self.pick_unique(),
                 price_view::PIN => self.toggle_price_pin(),
                 price_view::RESET_PRICE => self.reset_price_criteria(),
+                price_view::PRICE_ORDER => self.toggle_price_order(crate::evaluate::SortBy::Price),
+                price_view::LISTED_ORDER => self.toggle_price_order(crate::evaluate::SortBy::Listed),
+                price_view::METRIC_ORDER => {
+                    use crate::evaluate::SortBy;
+                    let metric=app_metric(&self.item,self.profile);
+                    self.toggle_price_order(if metric==SortBy::Dps {SortBy::Level}else{metric});
+                },
+                price_view::QUALITY_ORDER if !crate::evaluate::gem(&self.item) => {
+                    use crate::evaluate::SortBy;
+                    self.toggle_price_order(if app_metric(&self.item,self.profile)==SortBy::Dps {SortBy::Dps}else{SortBy::Quality});
+                },
                 price_view::CLOSE_RANGE => self.close_range(),
                 PRESET_EXACT | PRESET_LOWER | PRESET_CLEAR => self.preset(id),
                 UI_MODE => self.home(),
@@ -868,6 +970,7 @@ impl App {
                     },
                 BOPEN if self.fixture || std::env::var_os("ANIMORI_SOURCE_FIXTURES").is_some_and(|v|v=="1") =>
                     self.status("Fixtures never open an external browser."),
+                price_view::RARITY | price_view::BASE_SELECT | price_view::BASE_RARITY => self.pick_rarity(),
                 BOPEN => match self.current_trade_link() {
                     Ok(url) => {
                         let result = ShellExecuteW(
@@ -885,12 +988,13 @@ impl App {
                     Err(e) => self.status(&e),
                 },
                 BCHECK if !self.fixture => {
-                    self.status("This source build has no direct marketplace data. Advanced opens official trade.");
+                    self.status("Live listings are not bundled. Use Open on PoE Trade.");
                 },
                 BCHECK => {
                     if self.price_advanced { self.toggle_price_advanced(); }
                     self.load_offer_page(false);
                 },
+                MORE_OFFERS if self.recovery.is_some() => self.change_one_filter(),
                 MORE_OFFERS => self.load_offer_page(true),
                 price_ui::OFFER_ID if notice == LBN_DBLCLK as usize => self.show_selected_offer(false),
                 price_ui::OFFER_ID if notice == LBN_SELCHANGE as usize => {InvalidateRect(self.c.table,null(),0);},
@@ -904,9 +1008,11 @@ impl App {
         if let Some(token) = self.market_cancel.take() {
             token.store(true, Ordering::Release);
         }
+        unsafe { self.hide_offer_peek(); }
         self.market = None;
         self.cursor = None;
         self.offer_window = None;
+        self.recovery = None;
         self.offers.clear();
         self.offer_rows.clear();
     }
@@ -917,7 +1023,7 @@ impl App {
         if !self.offer_opt_in_pending {
             self.offer_opt_in_pending = true;
             show(check, "Allow direct offers");
-            self.status("Allow anonymous trade requests? No login. Click Allow to enable.");
+            self.status("Allow automatic anonymous searches on Evaluate?");
         } else {
             let mut s = self.settings.clone();
             s.anonymous_listings = true;
@@ -932,7 +1038,42 @@ impl App {
                 self.status("Could not save permission. Live offers remain off.");
             }
         }
+        self.layout_price();
         InvalidateRect(check, null(), 0);
+    }
+
+    // An Evaluate action is one request, never a network retry. Consent
+    // can only be changed with the separate, explicit button in the UI.
+    unsafe fn refresh_after_action(&mut self) {
+        if self.fixture && self.settings.anonymous_listings && !self.offer_opt_in_pending && self.market.is_none() {
+            self.load_offer_page(false);
+        }
+    }
+    unsafe fn price_presented_search(&mut self) {
+        if crate::evaluate::auto_search(&self.item, &self.raw_item) {
+            self.refresh_after_action();
+        }
+    }
+
+    // Local accelerator in this dialog only. It can never grant consent,
+    // submit from a game/chat box, or repeat requests while a key is held.
+    unsafe fn price_accelerator(&mut self, repeat: bool) -> bool {
+        if !matches!(self.mode, Mode::Price) { return false; }
+        if [self.c.currency, self.c.purchase, self.c.listed].iter()
+            .any(|&h| SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0) != 0) {
+            return false;
+        }
+        if repeat || self.market.is_some() { return true; }
+        if !self.fixture {
+            self.status("Live listings are not bundled. Use Open on PoE Trade.");
+            return true;
+        }
+        if !self.settings.anonymous_listings || self.offer_opt_in_pending {
+            self.status("Enable live offers with a click, or open trade site.");
+            return true;
+        }
+        self.command(BCHECK, 0);
+        true
     }
 
     unsafe fn load_offer_page(&mut self, more: bool) {
@@ -940,10 +1081,8 @@ impl App {
         if self.market.is_some() {
             return;
         }
-        if !self.fixture && !self.settings.anonymous_listings {
-            if !more {
-                self.live_offer_opt_in();
-            }
+        if !self.fixture {
+            self.status("Live listings are not bundled. Use Open on PoE Trade.");
             return;
         }
         let q = match self.current_query() {
@@ -963,7 +1102,7 @@ impl App {
                 .is_none_or(|f| f.is_empty())
         {
             self.log(Event::PriceCheck { phase: "no_rare_mod_selected", count: 0 });
-            self.status("Select at least one modifier for a meaningful rare item search.");
+            self.status("Select a mod or choose Crafting Base.");
             return;
         }
         let l = self.settings.league().to_owned();
@@ -987,6 +1126,7 @@ impl App {
         if self.fixture {
             // Fixture swaps only the response transport. The app itself still
             // validates the selected modifiers, mode, league and original cursor.
+            self.fixture_attempts += 1;
             match market::fixture_request(&l, &q, cursor) {
                 Ok(result) => self.add_offer_page(result),
                 Err(error) => self.status(&error.to_string()),
@@ -999,11 +1139,7 @@ impl App {
         self.market = Some(rx);
         self.market_cancel = Some(token.clone());
         self.log(Event::PriceCheck { phase: if more { "page_requested" } else { "search_requested" }, count: 0 });
-        self.status(if more {
-            "Loading the next offer page…"
-        } else {
-            "Loading matching offers…"
-        });
+        self.mark_offer_progress(more);
         std::thread::spawn(move || {
             let wanted = || !token.load(Ordering::Acquire);
             let result = if let Some(c) = cursor {
@@ -1016,8 +1152,15 @@ impl App {
             }
         });
     }
+    unsafe fn mark_offer_progress(&self, more: bool) {
+        show(self.c.offer_status, if more { "Next page…" } else { "Searching…" });
+        if !more { show(self.c.no_offers, "Checking official trade…"); }
+        self.status(if more { "Loading the next offer page." } else { "Loading matching offers." });
+    }
+
     unsafe fn add_offer_page(&mut self, r: market::Results) {
         let current=self.offer_window.get_or_insert_with(OfferWindow::default);
+        current.handoff=r.handoff;
         current.total=r.total;
         current.considered=r.considered;
         current.available=r.available;
@@ -1030,21 +1173,22 @@ impl App {
         let Some(open)=self.offer_window.as_ref() else{return;};
         let (total,considered,available)=(open.total,open.considered,open.available);
         let top=if reset{None}else{self.offer_row_at(LB_GETTOPINDEX)};
-        let chosen=if reset{Some(0)}else{self.offer_row_at(LB_GETCURSEL).map(|r|r.offer).or(Some(0))};
+        let chosen=if reset{None}else{self.offer_row_at(LB_GETCURSEL).map(|r|r.offer)};
         self.offers=open.rows.clone();
         self.rebuild_offer_rows(top,chosen);
         self.set_offer_visible(!self.offers.is_empty());
         show(self.c.offer_status,&if self.fixture{
             format!("{} sample offers",self.offers.len())
         }else{
-            format!("{} shown · {considered}/{available} checked",self.offers.len())
+            format!("{} shown · {considered}/{available}",self.offers.len())
         });
         self.status(&if self.fixture {"Preview data only. No market requests.".into()}
             else if total==0 {"Official trade found no matches for this search.".into()}
-            else if self.offers.is_empty() {"Offers expired or had no price. Try the next available page.".into()}
-            else {format!("{total} matching asks from official trade. Original currencies and prices.")});
+            else if self.offers.is_empty() {"No priced offers on this page.".into()}
+            else {format!("{total} listings on official trade. Asking prices only.")});
         if self.offers.is_empty(){
-            show(self.c.no_offers,if total==0{"No matching offers."}else{"No priced offers on this page."});
+            show(self.c.no_offers,if total==0{"No matches. Review your ranges or seller mode."}else{"No priced offers on this page."});
+            if total == 0 { self.suggest_relaxation(); }
         }
         InvalidateRect(self.c.table,null(),1);
     }
@@ -1056,7 +1200,15 @@ impl App {
         let list=self.c.table;
         SendMessageW(list,WM_SETREDRAW,0,0);
         SendMessageW(list,LB_RESETCONTENT,0,0);
+        self.hide_offer_peek();
         self.offer_rows=price_ui::offer_rows(&self.offers);
+        if self.sort_by == crate::evaluate::SortBy::Price
+            && let Some(prices) = self.comparable_prices() {
+            self.offer_rows.sort_by(|a,b| {
+                let order = prices[a.offer].total_cmp(&prices[b.offer]);
+                if self.high_first { order.reverse() } else { order }
+            });
+        }
         for (i,row) in self.offer_rows.iter().enumerate(){
             let item=&self.offers[row.offer];
             let label=format!("{} {} · {}",item.price,item.currency,item.name);
@@ -1068,15 +1220,20 @@ impl App {
                 break;
             }
         }
-        if let Some(i)=selected.filter(|&i|i<self.offer_rows.len()){SendMessageW(list,LB_SETCURSEL,i,0);}
-        if let Some(i)=top.map(|r|r.offer).filter(|&i|i<self.offer_rows.len()){SendMessageW(list,LB_SETTOPINDEX,i,0);}
+        let row_index = |offer| self.offer_rows.iter().position(|r| r.offer == offer);
+        if !self.offer_rows.is_empty() {
+            SendMessageW(list,LB_SETCURSEL,selected.and_then(row_index).unwrap_or(0),0);
+        }
+        if let Some(i)=top.and_then(|r|row_index(r.offer)){SendMessageW(list,LB_SETTOPINDEX,i,0);}
         SendMessageW(list,WM_SETREDRAW,1,0);
         InvalidateRect(list,null(),0);
     }
     unsafe fn add_listing_results(&mut self) {
         use crate::diagnostics::Event;
-        let Some(result) = self.market.as_ref().and_then(|r| r.try_recv().ok()) else {
-            return;
+        let result = match self.market.as_ref().map(|r| r.try_recv()) {
+            Some(Ok(result)) => result,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => Err(market::MarketError::Network),
+            _ => return,
         };
         self.market = None;
         self.market_cancel = None;
@@ -1096,7 +1253,10 @@ impl App {
                 ) {
                     self.cursor = None;
                 }
-                EnableWindow(self.c.more, self.cursor.is_some() as i32);
+                self.sync_page_button();
+                show(self.c.offer_status, if self.offers.is_empty() {
+                    "Search unavailable"
+                } else { "Next page unavailable" });
                 self.status(&e.to_string());
                 if self.offers.is_empty(){
                     show(self.c.no_offers,if matches!(e,market::MarketError::Blocked) {
@@ -1394,6 +1554,7 @@ impl App {
                 }
                 self.latest_scan = Some(scene);
             }
+            if matches!(self.mode, Mode::Price) { self.update_price_reference(); }
             self.price_status(&report);
         }
         if let Some(need) = queued.filter(|q| q.league == self.settings.league()) {
@@ -1564,7 +1725,7 @@ impl App {
 
     fn scan_display(&self, read: &crate::scan::Read) -> (Vec<crate::overlay::Label>, crate::overlay::Header) {
         use crate::scan::Read;
-        let mut labels = self.labels_for(read);
+        let (mut labels, below_floor) = self.evaluated_labels(read);
         let at = if let Read::Ritual(ritual) = read {
             ritual.placement.map(|r| (r.x, r.y)).unwrap_or((0, 0))
         } else {
@@ -1581,20 +1742,41 @@ impl App {
         };
         let recognized = crate::price_flow::read_count(read);
         let loading = self.pricing.is_loading();
-        let suffix = match labels.len() {
-            n if loading && n < recognized && matches!(read, Read::Ritual(_)) =>
-                format!("Loading prices ({n}/{recognized})"),
-            0 if recognized == 0 => "nothing recognized".into(),
-            0 if loading => "checking prices".into(),
-            0 if self.settings.overlay_floor > 0.0 => "no estimates shown".into(),
-            0 => "no estimates available".into(),
-            n => format!("{n}/{recognized} estimated · {basis}"),
+        // A hidden quote, an unfinished feed and an item without a reliable
+        // quote are different. Don't present all three as a failed scan.
+        let shown = labels.len();
+        let known = shown + below_floor;
+        let missing = recognized.saturating_sub(known);
+        let suffix = if recognized == 0 && known == 0 {
+            "nothing recognized".into()
+        } else if loading && missing > 0 {
+            format!("Loading prices ({known}/{recognized})")
+        } else if below_floor > 0 {
+            let low = format!("{below_floor} below floor");
+            if missing == 0 { format!("{shown} shown · {low} · {basis}") }
+            else { format!("{shown} shown · {low} · {missing} unpriced") }
+        } else if shown == 0 {
+            format!("{missing} unpriced · no estimates")
+        } else if missing > 0 {
+            format!("{shown}/{recognized} estimated · {basis} · {missing} unpriced")
+        } else {
+            format!("{shown}/{recognized} estimated · {basis}")
         };
         (labels, crate::overlay::Header { at, pane: match read { Read::Ritual(r) => r.placement, _ => None }, caption: format!("{title} · {suffix}") })
     }
 
     fn labels_for(&self, read: &crate::scan::Read) -> Vec<crate::overlay::Label> {
+        self.evaluated_labels(read).0
+    }
+
+    fn evaluated_labels(&self, read: &crate::scan::Read) -> (Vec<crate::overlay::Label>, usize) {
         use crate::{overlay::Label, scan::Read};
+        let below = std::cell::Cell::new(0);
+        let visible = |total: f64| {
+            let ok = self.meets_price_floor(total);
+            if !ok { below.set(below.get() + 1); }
+            ok
+        };
         let now = chrono::Utc::now();
         let phase = self.pricing.state(Instant::now());
         let unknown = if phase == Some("Checking prices…") {
@@ -1611,7 +1793,7 @@ impl App {
             &fallback
         };
         let caption = |name: &str, qty: f64| match eligible.quote(name, now) {
-            Some(q) if self.meets_price_floor(q.value * qty) => {
+            Some(q) if visible(q.value * qty) => {
                 let v = self.book.format(q.value * qty, &self.settings.price_unit);
                 if q.fresh {
                     Some(v)
@@ -1622,7 +1804,7 @@ impl App {
             Some(_) => None,
             None => Some(unknown.into()),
         };
-        match read {
+        let labels = match read {
             Read::Stash(s) => s
                 .cells
                 .iter()
@@ -1644,7 +1826,7 @@ impl App {
                         caption: match c.name.as_deref() {
                             Some(n) => {
                                 if let Some((q, true)) = eligible.ritual_quote(n, now) {
-                                    if !self.meets_price_floor(q.value) { return None; }
+                                    if !visible(q.value) { return None; }
                                     let value = self.book.format(q.value, &self.settings.price_unit);
                                     if q.fresh { format!("~{value}") } else { format!("~{value} {}m", q.age_minutes) }
                                 } else { caption(n, 1.0)? }
@@ -1675,7 +1857,8 @@ impl App {
                     })
                 })
                 .collect(),
-        }
+        };
+        (labels, below.get())
     }
 
     unsafe fn selftest_price_bootstrap(&mut self) -> bool {
@@ -1820,6 +2003,17 @@ impl App {
         {
             return false;
         }
+        if !ritual_header.caption.contains("1 unpriced") { return false; }
+        self.settings.overlay_floor = 8.0;
+        self.settings.overlay_floor_unit = "chaos".into();
+        let (low, low_header) = self.scan_display(&ritual);
+        let (filtered, exp_header) = self.scan_display(&s.read);
+        if !low.is_empty() || !low_header.caption.contains("1 below floor · 1 unpriced")
+            || filtered.len() != 1 || !exp_header.caption.contains("1 below floor") {
+            eprintln!("Threshold or missing price feedback mismatch: {} / {}", low_header.caption, exp_header.caption);
+            return false;
+        }
+        self.settings.overlay_floor = 0.0;
         let mut partial = ritual;
         if let Read::Ritual(r) = &mut partial { r.placement = None; }
         self.remember_scan_read(&partial, stamp);
@@ -1951,6 +2145,7 @@ impl App {
         if GetForegroundWindow() == game && IsIconic(game) == 0 {
             if matches!(self.mode, Mode::Price) {
                 let shown = self.present_price_surface(true);
+                if shown { self.price_presented_search(); }
                 self.log(crate::diagnostics::Event::PriceCheck {
                     phase: if !shown { "presentation_failed" } else if self.price_focused { "presented_and_focused" } else { "presented_click_to_focus" },
                     count: 0,
@@ -2031,7 +2226,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
     if msg == WM_DRAWITEM && lp != 0 {
         let row = &*(lp as *const DRAWITEMSTRUCT);
-        if row.CtlType == ODT_COMBOBOX && [price_view::CURRENCY,price_view::PURCHASE,price_view::LISTED].contains(&(row.CtlID as i32)) {
+        if row.CtlType == ODT_COMBOBOX && [price_view::CURRENCY,price_view::PURCHASE,price_view::LISTED,price_view::CULTIVATED].contains(&(row.CtlID as i32)) {
             price_ui::draw_combo(row,SendMessageW(row.hwndItem,WM_GETFONT,0,0) as HFONT);
             return 1;
         }
@@ -2039,7 +2234,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = APP.with(|a| {
                 let g=a.try_borrow().ok()?;
                 let app=g.as_ref()?;
-                price_ui::headings(row,app.font,app.dpi);
+                price_ui::headings(row,app.font,app.dpi,app.high_first,app.sort_by,app_metric(&app.item, app.profile));
                 Some(())
             });
             return 1;
@@ -2076,7 +2271,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 price_ui::OFFER_ID => {
                     let model = app.offer_rows.get(row.itemID as usize);
                     price_ui::card(row,model.and_then(|r|app.offers.get(r.offer)),
-                        model.is_some_and(|r|app.full_offer==Some(r.offer)),row.itemID as usize,app.font,app.dpi);
+                        model.is_some_and(|r|app.full_offer==Some(r.offer)),row.itemID as usize,app.font,app.dpi,app_metric(&app.item, app.profile));
                 }
                 HOME_ROWS => app.draw_sheet_row(row),
                 FARM_ROWS => app.draw_farm_row(row),
@@ -2123,6 +2318,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         && crate::hideout::idle_modifiers(|k| down(k))
                 });
             }
+            price_view::MARKET_SCROLL if matches!(app.mode,Mode::Price)=>app.market_track_scroll(wp,lp as HWND),
             price_view::PRICE_ESCAPE if matches!(app.mode,Mode::Price)=>app.price_escape(),
             price_view::PRICE_ESCAPE=>{PostMessageW(h,WM_CLOSE,0,0);},
             crate::tooltip_ui::TOGGLE_TOOLTIP | price_view::EDIT_TOOLTIP
@@ -2131,8 +2327,9 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             price_view::MOD_NAV if matches!(app.mode,Mode::Price) && lp==app.c.tooltip as LPARAM =>
                 app.navigate_mods(wp as u16),
             price_view::MOD_SCROLL if matches!(app.mode,Mode::Price) && lp==app.c.tooltip as LPARAM => app.scroll_mods(wp as isize),
+            OFFER_HOVER if matches!(app.mode,Mode::Price) && lp == app.c.table as LPARAM => app.peek_offer(wp),
             OFFER_PREVIEW if matches!(app.mode,Mode::Price)&&lp==app.c.table as LPARAM => {
-                if wp < app.offer_rows.len() {
+                if wp < app.offer_rows.len() && !app.pin_offer(wp) {
                     SendMessageW(app.c.table,LB_SETCURSEL,wp,0);
                     app.show_selected_offer(false);
                 }
@@ -2146,7 +2343,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             tray::CALLBACK => {
                 if let Some(event) = tray::event(wp, lp, app.tray.modern) {
-                    let action = if event == 0 { app.tray.menu(wp) } else { event };
+                    let action = if event == 0 { app.tray.menu(wp, !app.raw_item.is_empty()) } else { event };
                     app.tray_action(action);
                 }
             }
@@ -2333,6 +2530,23 @@ fn render_scene(scene: &str, scale: u32, path: &Path, visible: bool) -> Result<(
         "unique",
         "weapon",
         "price-empty",
+        "price-stack",
+        "price-gem",
+        "price-tablet",
+        "price-waystone",
+        "price-svalinn",
+        "price-sword",
+        "ref-sable", "ref-sable-expanded", "ref-unique", "ref-craft", "ref-rare",
+        "sable-criteria-before", "sable-criteria-active", "sable-offer-full", "sable-offer-partial", "sable-eye-full", "sable-eye-partial","sable-unmapped",
+        "overlay-eye",
+        "overlay31-sable-compare", "overlay31-narrow", "overlay31-readonly",
+        "overlay31-rare", "overlay31-normal", "overlay31-magic",
+        "overlay-crafting",
+        "overlay-actions",
+        "price-loading",
+        "price-zero",
+        "price-broaden",
+        "price-high",
         "price-blocked",
         "price-consent",
         "price-long-offers",
@@ -2360,6 +2574,20 @@ fn render_scene(scene: &str, scale: u32, path: &Path, visible: bool) -> Result<(
         "Item Class: One Hand Swords\nRarity: Rare\nPreview Wheel Sword\nAncestral Sword\n--------\nPhysical Damage: 269-508\nFire Damage: 51-87\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.54\n--------\nItem Level: 81\n--------\n186% increased Physical Damage\nAdds 33 to 61 Physical Damage\n36% increased Attack Speed\n+28 to Strength\n+32% to Cold Resistance\n+101 to Accuracy Rating\n26% increased Critical Hit Chance\n+4 to Level of all Melee Skills"
     } else if matches!(scene, "price-long-offers" | "price-offer-scroll" | "rare-compact") {
         "Item Class: One Hand Swords\nRarity: Rare\nPreview Search Sword\nAncestral Sword\n--------\nPhysical Damage: 269-508\nFire Damage: 51-87\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.54\n--------\nItem Level: 81\n--------\n186% increased Physical Damage\nAdds 33 to 61 Physical Damage\n36% increased Attack Speed"
+    } else if scene.starts_with("ref-") || scene.starts_with("sable-") || scene.starts_with("overlay31-") || scene == "overlay-crafting" {
+        "Item Class: Gloves\nRarity: Normal\nMassive Mitts\n--------\nArmour: 187\n--------\nRequires Level: 80\nRune Sockets: 2\nItem Level: 83"
+    } else if matches!(scene, "price-sword" | "overlay-eye") {
+        "Item Class: One Hand Swords\nRarity: Rare\nHavoc Edge\nAncestral Sword\n--------\nPhysical Damage: 300-500\nAttacks per Second: 1.58\n--------\nItem Level: 81\n--------\n180% increased Physical Damage\nAdds 50 to 70 Physical Damage\n36% increased Attack Speed"
+    } else if scene == "price-stack" {
+        "Item Class: Stackable Currency\nRarity: Currency\nOrb of Chance\n--------\nStack Size: 7/20"
+    } else if scene == "price-gem" {
+        "Item Class: Uncut Gems\nRarity: Currency\nUncut Skill Gem\n--------\nLevel: 19"
+    } else if scene == "price-tablet" {
+        "Item Class: Tablets\nRarity: Unique\nThe Grand Project\nIrradiated Tablet\n--------"
+    } else if scene == "price-waystone" {
+        "Item Class: Waystones\nRarity: Magic\nAbundant Waystone (Tier 15) of the Foe\n--------\nWaystone Tier: 15"
+    } else if scene == "price-svalinn" {
+        price_view::SVALINN_SAMPLE
     } else if scene == "unidentified-diamond" {
         "Item Class: Jewels\nRarity: Unique\nDiamond\n--------\nUnidentified"
     } else if scene == "weapon" {
@@ -2507,6 +2735,7 @@ fn run_inner(
                 tooltip: Vec::new(),
                 raw_item: String::new(),
                 showing_raw: false,
+                showing_criteria: false,
                 full_offer: None,
                 sheet: desk::Sheet::default(),
                 visible_rewards: Vec::new(),
@@ -2515,6 +2744,8 @@ fn run_inner(
                 store,
                 settings,
                 ledger,
+                displayed_farm_run: None,
+                farm_draft: None,
                 settings_valid,
                 ledger_valid,
                 mode: Mode::Home,
@@ -2531,6 +2762,12 @@ fn run_inner(
                 offers: Vec::new(),
                 offer_rows: Vec::new(),
                 offer_opt_in_pending: false,
+                high_first: false,
+                sort_by: Default::default(),
+                offer_peek: None,
+                fixture_attempts: 0,
+                rarity_choice: None,
+                recovery: None,
                 price_generation: 0,
                 price_focused: false,
                 price_presented: false,
@@ -2544,7 +2781,7 @@ fn run_inner(
                 diag,
                 book,
                 fixture: harness,
-                broad: false,
+                profile: Default::default(),
                 exact_base:false,
                 pinned_price:false,
                 preset_drafts:[None,None],
@@ -2554,8 +2791,11 @@ fn run_inner(
                 trap_close_without_tray: selftest,
             });
             let app = borrow.as_mut().unwrap();
+            // Use the actual work area for the high-DPI Sable proofs. A
+            // taller synthetic desktop placed ListBox pixels off monitor
+            // under PrintWindow, which did not test the real placement path.
             if render.is_some()&&(scene.starts_with("price")||scene.starts_with("oro")
-                ||matches!(scene,"weapon"|"unique"|"rare-compact")){
+                ||scene.starts_with("overlay31-")||matches!(scene,"weapon"|"unique"|"rare-compact")){
                 app.fixture_work_area=Some(RECT{ left:0,top:0,right:1920,bottom:1040 });
             }
             if let Some((i, s)) = fixture.and_then(|s| market::item(s).ok().map(|i| (i, s))) {
@@ -2592,7 +2832,12 @@ fn run_inner(
                             app.filter_command(filter_panel::F_NEXT);
                         }
                     }
-                    "filters-empty" => app.build_filters(),
+                    "filters-empty" => {
+                        app.build_filters();
+                        if let Err(e) = app.verify_pack_onboarding() {
+                            eprintln!("Missing Sound Pack onboarding: {e:#}"); return false;
+                        }
+                    }
                     "filters-picker" | "filters-picker-empty" => {
                         if let Err(error) = app.picker_proof(scene == "filters-picker-empty") {
                             eprintln!("Cannot prepare Filters picker proof: {error}");
@@ -2679,6 +2924,7 @@ fn run_inner(
                     "price-position" => {
                         app.fixture_work_area = Some(RECT { left: -2010, top: -120, right: -30, bottom: 1290 });
                         app.resize(true);
+                        app.layout_price();
                     }
                     "price-long-offers" | "price-offer-scroll" | "rare-compact" | "rare-wheel" => {
                         if let Err(error) = app.long_offer_fixture(scene == "price-offer-scroll") {
@@ -2687,9 +2933,81 @@ fn run_inner(
                         }
                         if matches!(scene,"rare-compact"|"rare-wheel"){app.price_escape();}
                     }
+                    n if n.starts_with("overlay31-") => {
+                        if let Err(e) = app.overlay31_proof(scene) {
+                            eprintln!("Overlay31 proof: {e:#}"); return false;
+                        }
+                    }
+                    "sable-unmapped" => {
+                        if let Err(e)=app.unmapped_regression(){
+                            eprintln!("Read-only mod regression: {e:#}");return false;
+                        }
+                    }
+                    "sable-criteria-before"|"sable-criteria-active"|"sable-offer-full"|"sable-offer-partial"|"sable-eye-full"|"sable-eye-partial" => {
+                        if let Err(e)=app.sable_live_regression(scene) {
+                            eprintln!("Sable live regression: {e:#}"); return false;
+                        }
+                    }
+                    "ref-craft"|"ref-rare"|"ref-unique"|"ref-sable"|"ref-sable-expanded" => {
+                        if let Err(e) = app.reference_scene(scene) {
+                            eprintln!("Evaluate reference item: {e:#}"); return false;
+                        }
+                    }
+                    "overlay-actions" => {
+                        if let Err(error) = app.verify_overlay_actions() {
+                            eprintln!("Evaluate interaction proof: {error:#}"); return false;
+                        }
+                    }
+                    "overlay-crafting" => {
+                        if let Err(error) = app.verify_crafting_profile() {
+                            eprintln!("Crafting Base: {error:#}"); return false;
+                        }
+                    }
+                    "price-sword" | "overlay-eye" => {
+                        if let Err(error)=app.verify_sword() {
+                            eprintln!("Sword search: {error:#}"); return false;
+                        }
+                        if let Err(error) = app.verify_hover(scene=="overlay-eye") {
+                            eprintln!("Offer hover: {error:#}"); return false;
+                        }
+                    }
+                    "price-stack" => {
+                        if let Err(error)=app.verify_stack() {
+                            eprintln!("Stack check: {error:#}"); return false;
+                        }
+                    }
+                    "price-gem" | "price-waystone" | "price-tablet" => {
+                        let Ok(q) = app.current_query() else { return false; };
+                        if q["query"]["type"] != match scene {
+                            "price-gem" => "Uncut Skill Gem (Level 19)",
+                            "price-waystone" => "Waystone (Tier 15)",
+                            _ => "Irradiated Tablet"
+                        } || (scene == "price-tablet" && q["query"]["name"] != "The Grand Project") {
+                            eprintln!("Invalid market identity for {scene}: {q}"); return false;
+                        }
+                    }
+                    "price-svalinn" => {
+                        if let Err(e)=app.verify_svalinn() {
+                            eprintln!("Svalinn threshold: {e:#}"); return false;
+                        }
+                    }
+                    "price-zero" | "price-broaden" => {
+                        app.add_offer_page(market::Results::default());
+                        if scene=="price-broaden" { app.command(MORE_OFFERS,0); }
+                    }
+                    "price-high" => {
+                        SendMessageW(app.c.currency,CB_SETCURSEL,1,0);
+                        app.command(price_view::CURRENCY,CBN_SELCHANGE as usize);
+                        app.command(price_view::PRICE_ORDER,0);
+                        app.command(BCHECK,0);
+                    }
+                    "price-loading" => app.mark_offer_progress(false),
                     "price-blocked" => {
-                        app.status("Official trade refused direct listings. Use Open trade site below.");
-                        show(app.c.no_offers,"Official trade refused direct listings.");
+                        let (tx, rx) = mpsc::channel();
+                        app.market = Some(rx);
+                        app.mark_offer_progress(false);
+                        tx.send(Err(market::MarketError::Blocked)).unwrap();
+                        app.add_listing_results();
                     }
                     "weapon" | "price-empty" | "unique" | "tray-ink" => (),
                     _ => return false,
@@ -2704,8 +3022,26 @@ fn run_inner(
             ready
                 && (if scene=="tray-ink" {
                     tray::prove(h,path).map_err(|e|format!("Tray fixture: {e:#}"))
+                } else if scene == "overlay-eye" || scene.starts_with("sable-eye-") {
+                    let peek = APP.with(|a| a.borrow().as_ref().and_then(|app| app.offer_peek));
+                    if let Some((popup,_)) = peek { price_ui::snapshot(popup,path) }
+                    else { Err("No preview surface created".to_string()) }
                 } else if visible {
                     crate::visible_probe::show_capture(h, path, &PAINT_COUNT, || {
+                        if scene=="overlay31-sable-compare" {
+                            let popup = APP.with(|a| a.borrow().as_ref().and_then(|app| app.offer_peek))
+                                .map(|(popup,_)| popup).ok_or("Pinned comparison was not created")?;
+                            let a=crate::window_surface::root_rect(h).ok_or("No item card bounds")?;
+                            let b=crate::window_surface::root_rect(popup).ok_or("No comparison bounds")?;
+                            if b.left<a.right && b.right>a.left {
+                                return Err("Reference requires an adjacent comparison at this work area".into());
+                            }
+                            ShowWindow(popup, SW_SHOWNOACTIVATE);
+                            if IsWindowVisible(popup) == 0 { return Err("Comparison was not rendered on the private desktop".into()); }
+                            price_ui::snapshot(popup,&path.with_extension("compare.png"))?;
+                            std::fs::write(path.with_extension("compare.txt"),format!("{} {}",b.left-a.left,b.top-a.top))
+                                .map_err(|e| e.to_string())?;
+                        }
                         if matches!(scene,"oro-wheel"|"rare-wheel") {
                             price_view::prove_mod_wheel(h,scene=="rare-wheel")
                                 .map_err(|error|format!("Mod wheel proof: {error:#}"))
@@ -2728,22 +3064,36 @@ fn run_inner(
             let panels_ok = APP.with(|a| {
                 let mut guard = a.borrow_mut();
                 let app = guard.as_mut().unwrap();
+                // Local controller cost on warm clipboard text only; no game,
+                // network, filesystem reads, capture, or compositor timings.
+                let raw = app.raw_item.clone();
+                let mut samples = Vec::new();
+                for _ in 0..20 {
+                    let start = Instant::now();
+                    let Ok(item) = market::item(&raw) else { eprintln!("UI verification line {}", line!()); return false; };
+                    app.item_view(item, &raw);
+                    if app.current_query().is_err() { eprintln!("UI verification line {}", line!()); return false; }
+                    samples.push(start.elapsed().as_secs_f64() * 1e3);
+                }
+                samples.sort_by(f64::total_cmp);
+                println!("Warm parse + hidden Price Check window + query: median {:.2} ms, p95 {:.2} ms (n=20); no capture, render or network",
+                    (samples[9] + samples[10]) * 0.5, samples[18]);
                 if app.filters.len()<3 || app.expanded_body || app.range_edit.is_some(){
-                    return false;
+                    eprintln!("UI verification line {}", line!()); return false;
                 }
                 let Some(index) = app
                     .filters
                     .iter()
                     .position(|f| f.id == "pseudo.pseudo_total_elemental_resistance")
                 else {
-                    return false;
+                    eprintln!("UI verification line {}", line!()); return false;
                 };
-                let Some(row)=app.tooltip.iter().position(|t|t.index==Some(index))else{return false;};
+                let Some(row)=app.tooltip.iter().position(|t|t.index==Some(index))else{eprintln!("UI verification line {}", line!()); return false;};
                 app.toggle_tooltip(row,true);
                 let write=|a:&App,l:&str,h:&str|{show(a.c.range_min,l);show(a.c.range_max,h);};
                 write(app,"85","100");
                 let Ok(q) = app.current_query() else {
-                    return false;
+                    eprintln!("UI verification line {}", line!()); return false;
                 };
                 if q["query"]["stats"][0]["filters"]
                     .as_array()
@@ -2754,17 +3104,17 @@ fn run_inner(
                         })
                     })
                 {
-                    return false;
+                    eprintln!("UI verification line {}", line!()); return false;
                 }
                 app.command(price_view::ITEM_PRESET,0);
-                if !app.current_query().is_ok_and(|q|q["query"]["type"]=="Gold Ring"){return false;}
+                if !app.current_query().is_ok_and(|q|q["query"]["type"]=="Gold Ring"){eprintln!("UI verification line {}", line!()); return false;}
                 app.command(price_view::ITEM_PRESET,0);
                 if !app.current_query().is_ok_and(|q|q["query"]["type"].is_null()
-                    && q["query"]["stats"][0]["filters"].as_array().is_some_and(|v|v.iter().any(|f|f["id"]=="pseudo.pseudo_total_elemental_resistance" && f["value"]["min"]==85))){return false;}
-                let Some(row)=app.tooltip.iter().position(|t|t.index==Some(index))else{return false;};
+                    && q["query"]["stats"][0]["filters"].as_array().is_some_and(|v|v.iter().any(|f|f["id"]=="pseudo.pseudo_total_elemental_resistance" && f["value"]["min"]==85))){eprintln!("UI verification line {}", line!()); return false;}
+                let Some(row)=app.tooltip.iter().position(|t|t.index==Some(index))else{eprintln!("UI verification line {}", line!()); return false;};
                 app.toggle_tooltip(row,true);
                 write(app,"101","100");
-                if app.current_query().is_ok(){return false;}
+                if app.current_query().is_ok(){eprintln!("UI verification line {}", line!()); return false;}
                 write(app,"85","100");
                 let mut l: RECT = std::mem::zeroed();
                 let mut r: RECT = std::mem::zeroed();
@@ -2775,109 +3125,127 @@ fn run_inner(
                 if GetWindowLongW(app.c.tooltip, GWL_STYLE) as u32 & WS_VISIBLE == 0
                     || !app.tooltip.iter().any(|r|r.text=="+126 to maximum Life")
                     || app.tooltip.iter().any(|r|r.text.starts_with("Item Class:"))
-                    || !((l.left-r.left).abs()<4 && l.bottom<=f.top && f.bottom<r.top && r.bottom-r.top>=app.sp(27)*4)
+                    || !((l.left-r.left).abs()<4 && l.right<=f.left && f.top>=l.top && f.bottom<=l.bottom+3 && f.bottom<r.top && r.bottom-r.top>=app.sp(24)*4)
                 {
-                    return false;
+                    eprintln!("UI verification line {}", line!()); return false;
                 }
                 app.command(SHOW_DETAILS,0);
-                if !window_text(app.c.details).contains("Item Class:"){return false;}
+                if !window_text(app.c.details).contains("Item Class:"){eprintln!("UI verification line {}", line!()); return false;}
                 app.command(SHOW_DETAILS,0);
                 // Explicit opt-in is persisted, but neither click performs a request.
                 app.settings.anonymous_listings=false;
                 app.live_offer_opt_in();
-                if !app.offer_opt_in_pending || app.settings.anonymous_listings || app.market.is_some(){return false;}
+                if !app.offer_opt_in_pending || app.settings.anonymous_listings || app.market.is_some(){eprintln!("UI verification line {}", line!()); return false;}
                 app.live_offer_opt_in();
-                if app.offer_opt_in_pending || !app.store.settings().is_ok_and(|s|s.anonymous_listings) || app.market.is_some(){return false;}
+                if app.offer_opt_in_pending || !app.store.settings().is_ok_and(|s|s.anonymous_listings) || app.market.is_some(){eprintln!("UI verification line {}", line!()); return false;}
                 write(app,"101","100");
                 app.command(BCHECK, 0);
-                if !app.offers.is_empty(){return false;}
+                if !app.offers.is_empty(){eprintln!("UI verification line {}", line!()); return false;}
                 write(app,"85","100");
                 app.command(BCHECK, 0);
                 if SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=3 || !app.expanded_body {
-                    return false;
+                    eprintln!("UI verification line {}", line!()); return false;
                 }
                 let original=SendMessageW(app.c.table,LB_GETCOUNT,0,0);
                 let original_top=SendMessageW(app.c.table,LB_GETTOPINDEX,0,0);
                 app.command(price_view::PRICE_ADVANCED,0);
-                if !app.price_advanced || app.verify_compact_geometry().is_err() {return false;}
+                if !app.price_advanced || app.verify_compact_geometry().is_err() {eprintln!("UI verification line {}", line!()); return false;}
                 app.price_escape();
                 if app.price_advanced || app.verify_compact_geometry().is_err()
                     || SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=original
-                    || SendMessageW(app.c.table,LB_GETTOPINDEX,0,0)!=original_top {return false;}
+                    || SendMessageW(app.c.table,LB_GETTOPINDEX,0,0)!=original_top {eprintln!("UI verification line {}", line!()); return false;}
                 app.show_selected_offer(false);
                 if app.full_offer != Some(0) || !window_text(app.c.details).contains("+52% to Cold Resistance")
-                    || SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=original {return false;}
+                    || SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=original {eprintln!("UI verification line {}", line!()); return false;}
                 app.price_escape();
-                if app.full_offer.is_some() || !app.tooltip.iter().any(|l|l.text=="+45% to Cold Resistance"){return false;}
+                if app.full_offer.is_some() || !app.tooltip.iter().any(|l|l.text=="+45% to Cold Resistance"){eprintln!("UI verification line {}", line!()); return false;}
                 app.command(MORE_OFFERS,0);
-                if SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=5 || app.cursor.is_some(){return false;}
+                if SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=5 || app.cursor.is_some(){eprintln!("UI verification line {}", line!()); return false;}
                 SendMessageW(app.c.purchase,CB_SETCURSEL,1,0);
                 app.command(price_view::PURCHASE,CBN_SELCHANGE as usize);
-                if !app.current_query().is_ok_and(|q|q["query"]["status"]["option"]=="available"){return false;}
+                if !app.current_query().is_ok_and(|q|q["query"]["status"]["option"]=="available"){eprintln!("UI verification line {}", line!()); return false;}
                 SendMessageW(app.c.purchase,CB_SETCURSEL,0,0);
                 app.command(price_view::PURCHASE,CBN_SELCHANGE as usize);
-                if !app.current_query().is_ok_and(|q|q["query"]["status"]["option"]=="securable"){return false;}
+                if !app.current_query().is_ok_and(|q|q["query"]["status"]["option"]=="securable"){eprintln!("UI verification line {}", line!()); return false;}
                 SendMessageW(app.c.currency,CB_SETCURSEL,3,0);
                 app.command(price_view::CURRENCY,CBN_SELCHANGE as usize);
                 app.command(BCHECK,0);
-                if app.offers.is_empty() || app.offers.iter().any(|o|o.currency!="chaos") {return false;}
+                if app.offers.is_empty() || app.offers.iter().any(|o|o.currency!="chaos") {eprintln!("UI verification line {}", line!()); return false;}
                 SendMessageW(app.c.listed,CB_SETCURSEL,1,0);
                 app.command(price_view::LISTED,CBN_SELCHANGE as usize);
                 if app.cursor.is_some() || app.market.is_some() || !app.offers.is_empty()
                     || !app.current_query().is_ok_and(|q|q["query"]["filters"]["trade_filters"]["filters"]["indexed"]["option"]=="1day"){
-                    return false;
+                    eprintln!("UI verification line {}", line!()); return false;
                 }
                 app.command(price_view::SELLERS,0);
                 if !app.current_query().is_ok_and(|q|q["query"]["filters"]["trade_filters"]["filters"]["collapse"]["option"]=="true"){
-                    return false;
+                    eprintln!("UI verification line {}", line!()); return false;
+                }
+                if let Err(e) = app.verify_price_recovery() {
+                    eprintln!("Filter recovery and tray proof: {e:#}");
+                    eprintln!("UI verification line {}", line!()); return false;
                 }
                 app.command(PRESET_CLEAR,0);
                 if SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=0 || !app.offers.is_empty()||app.expanded_body {
-                    return false;
+                    eprintln!("UI verification line {}", line!()); return false;
                 }
                 app.command(PRESET_EXACT,0);
                 let item=market::item(price_view::ORO_SAMPLE).expect("Oro fixture");
                 app.item_view(item,price_view::ORO_SAMPLE);
                 if let Err(error)=app.oro_fixture(false){
                     eprintln!("Unique tooltip/editor proof: {error:#}");
-                    return false;
+                    eprintln!("UI verification line {}", line!()); return false;
                 }
                 if let Err(error) = app.long_offer_fixture(true) {
                     eprintln!("Long offer native geometry: {error}");
-                    return false;
+                    eprintln!("UI verification line {}", line!()); return false;
                 }
                 app.command(UI_MODE,0);
-                if !matches!(app.mode,Mode::Home) || app.c.table.is_null(){return false;}
+                if !matches!(app.mode,Mode::Home) || app.c.table.is_null(){eprintln!("UI verification line {}", line!()); return false;}
                 app.command(BSETTINGS,0);
-                if !matches!(app.mode,Mode::Settings){return false;}
+                if !matches!(app.mode,Mode::Settings){eprintln!("UI verification line {}", line!()); return false;}
                 show(app.c.b,"Alt+Q");
                 show(app.c.d,"Alt+W");
                 show(app.c.floor,"3");
+                app.command(BADVANCED, 0);
+                SendMessageW(app.c.c, BM_SETCHECK, 0, 0);
+                app.command(BADVANCED, 0);
+                app.command(BADVANCED, 0);
+                if SendMessageW(app.c.c, BM_GETCHECK, 0, 0) != 0 || !app.settings.anonymous_listings {
+                    eprintln!("Advanced toggles lost the live-offers draft or saved it prematurely"); eprintln!("UI verification line {}", line!()); return false;
+                }
+                app.command(BADVANCED, 0);
                 app.command(BSAVE,0);
-                let Ok(persisted)=app.store.settings()else{return false;};
-                if persisted.item_check_key!="Alt+Q" || persisted.toggle_key!="Alt+W" || persisted.overlay_floor!=3.0 {
+                let Ok(persisted)=app.store.settings()else{eprintln!("UI verification line {}", line!()); return false;};
+                if persisted.anonymous_listings || persisted.item_check_key!="Alt+Q" || persisted.toggle_key!="Alt+W" || persisted.overlay_floor!=3.0 {
                     eprintln!("Settings round trip: {} {} {} ({})",persisted.item_check_key,persisted.toggle_key,persisted.overlay_floor,window_text(app.c.status));
-                    return false;
+                    eprintln!("UI verification line {}", line!()); return false;
                 }
                 if let Err(e) = app.filters_fixture_test() {
-                    eprintln!("Filters UI fixture: {e:#}");return false;
+                    eprintln!("Filters UI fixture: {e:#}");eprintln!("UI verification line {}", line!()); return false;
                 }
                 app.command(BTN_MODE,0);
-                if !matches!(app.mode,Mode::Farm)||app.c.table.is_null(){return false;}
+                if !matches!(app.mode,Mode::Farm)||app.c.table.is_null(){eprintln!("UI verification line {}", line!()); return false;}
                 show(app.c.b,"40");
                 app.command(BSAVE,0);
-                if app.ledger.active.is_none(){return false;}
+                if app.ledger.active.is_none(){eprintln!("UI verification line {}", line!()); return false;}
                 app.book.league=app.settings.league().into();
                 app.book.source_at=Some(chrono::Utc::now());
-                if app.book.exchange(&json!({"core":{"primary":"chaos","rates":{}},"items":[{"id":"ex","name":"Exalted Orb"}],"lines":[{"id":"ex","primaryValue":5}]})).is_err(){return false;}
+                if app.book.exchange(&json!({"core":{"primary":"chaos","rates":{}},"items":[{"id":"ex","name":"Exalted Orb"}],"lines":[{"id":"ex","primaryValue":5}]})).is_err(){eprintln!("UI verification line {}", line!()); return false;}
                 show(app.c.reward_name,"Exalted Orb");
                 show(app.c.reward_qty,"10");
                 app.command(BQUOTE,0);
-                if checked_number(&window_text(app.c.c))!=Some(50.0){return false;}
+                if checked_number(&window_text(app.c.c))!=Some(50.0){eprintln!("UI verification line {}", line!()); return false;}
                 show(app.c.d,"42");
+                app.command(UI_MODE,0);
+                app.tray_action(tray::JOURNAL);
+                if checked_number(&window_text(app.c.c)) != Some(50.0)
+                    || window_text(app.c.d) != "42" || window_text(app.c.b) != "40" {
+                    eprintln!("Active run lost its draft during a tray round-trip"); eprintln!("UI verification line {}", line!()); return false;
+                }
                 app.command(BSAVE,0);
-                let Ok(ledger)=app.store.ledger()else{return false;};
-                if ledger.active.is_some() || ledger.runs.len()!=1 || ledger.runs[0].cash()!=Some(2.0){return false;}
+                let Ok(ledger)=app.store.ledger()else{eprintln!("UI verification line {}", line!()); return false;};
+                if ledger.active.is_some() || ledger.runs.len()!=1 || ledger.runs[0].cash()!=Some(2.0){eprintln!("UI verification line {}", line!()); return false;}
                 SendMessageW(app.c.table,LB_SETCURSEL,0,0);
                 app.command(FARM_ROWS,1);
                 show(app.c.sale_edit,"45");
@@ -2921,6 +3289,17 @@ fn run_inner(
             APP.with(|a| a.borrow_mut().as_mut().unwrap().enter_idle(fixture.is_some() && !minimized));
             let mut m: MSG = std::mem::zeroed();
             while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                if m.message == WM_KEYDOWN && m.wParam == VK_RETURN as usize
+                    && GetKeyState(VK_MENU as i32) >= 0
+                    // Offer rows and explicit non-search footer actions retain
+                    // their keyboard activation. Enter cannot opt a user in.
+                    && (GetKeyState(VK_CONTROL as i32) < 0 || !matches!(GetDlgCtrlID(m.hwnd),
+                        price_ui::OFFER_ID | BOPEN | MORE_OFFERS | BCLOSE | OFFER_DETAILS))
+                    && GetKeyState(VK_SHIFT as i32) >= 0 && GetForegroundWindow() == h
+                    && (m.hwnd == h || IsChild(h, m.hwnd) != 0)
+                    && APP.with(|a| a.borrow_mut().as_mut()
+                        .is_some_and(|app| app.price_accelerator(m.lParam & (1 << 30) != 0)))
+                { continue; }
                 if IsDialogMessageW(h, &m) == 0 {
                     TranslateMessage(&m);
                     DispatchMessageW(&m);

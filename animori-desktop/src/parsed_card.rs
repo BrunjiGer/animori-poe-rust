@@ -27,7 +27,7 @@ pub fn build(item: &Value, full: &str) -> Card {
         } else {
             String::new()
         },
-        rarity: ["Unique", "Magic", "Rare", "Currency"]
+        rarity: ["Unique", "Magic", "Rare", "Normal", "Currency"]
             .into_iter()
             .find(|k| item[*k].as_bool() == Some(true))
             .map(|k| {

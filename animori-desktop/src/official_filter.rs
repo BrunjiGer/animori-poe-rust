@@ -13,7 +13,7 @@ use std::{
 
 const PREFIX: &str = "animori-sound-pack-v";
 const ASSET: &str = "Animori-Sound-Pack.json.gz";
-const FILE: &str = "Animori Sound Pack - Official.filter";
+pub(crate) const FILE: &str = "Animori Sound Pack - Official.filter";
 const SOUND_ROOT: &str = "AnimoriOfficialSounds";
 const MARK: &str = "# Animori official release v";
 const MAX_DOWNLOAD: usize = 20 * 1024 * 1024;
@@ -331,6 +331,63 @@ pub fn fetch_install(root: &Path) -> Result<(u32, PathBuf)> {
         serde_json::from_slice(&bounded(GzDecoder::new(bytes.as_slice()), MAX_EXPANDED)?)?;
     Ok((v, install(root, v, b)?))
 }
+/// Verifies the ordinary, unauthenticated GUI's exact download and local edit paths.
+pub fn public_health() -> Result<(), String> {
+    (|| -> Result<()> {
+        let target = tempfile::tempdir()?;
+        let (version, installed) = fetch_install(target.path())?;
+        let audio_dir = target.path().join(SOUND_ROOT).join(format!("v{version}"));
+        let sounds = fs::read_dir(audio_dir)?
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("mp3")))
+            .count();
+        use crate::filter_workspace::{Input, Workspace};
+        let input = Input::local(&installed)?;
+        let before = input.tiers();
+        let ids = before.iter().map(|t| t.id.as_str()).collect::<Vec<_>>();
+        if version == 1 {
+            ensure!(sounds == 13 && before.len() == 27, "Unexpected official v1 audio or tier count.");
+        }
+        for required in ["currency s", "currency a", "currency b", "currency c", "currency d",
+            "currency e", "unique t1", "unique t2", "unique t3", "omens b", "emotions b",
+            "catalysts b", "essences b"] {
+            ensure!(ids.contains(&required), "Public pack did not yield {required}.");
+        }
+        println!("Anonymous immutable Sound Pack v{version}: {sounds} MP3, {} named tier groups.", before.len());
+        // Exercise the same sound override and managed-copy paths as the UI,
+        // with a disposable Workspace and sound. Its original stays unchanged.
+        let official_text=std::fs::read(&installed)?;
+        let profile=target.path().join("preview-profile");
+        std::fs::create_dir(&profile)?;
+        let sample=profile.join("Currency-B-proof.wav");
+        let wav=b"RIFF\x26\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x02\x00\x00\x00\x00\x00";
+        std::fs::write(&sample,wav)?;
+        let mut work=Workspace::open(&profile)?;
+        work.remember_source(&input)?;
+        work.select_tier_sound(&input,"currency b",&sample)?;
+        let managed=work.install(&input,target.path())?;
+        ensure!(managed!=installed && std::fs::read(&installed)?==official_text,"Source file changed.");
+        let edited=Input::local(&managed)?.tiers();
+        ensure!(edited.len()==before.len(),"The copied filter lost a tier.");
+        for row in &before {
+            let seen=edited.iter().find(|t|t.id==row.id).context("Named tier not found in edited copy.")?;
+            ensure!(seen.silent_blocks==row.silent_blocks && seen.editable==row.editable,"Tier settings changed for {}",row.id);
+            if row.id=="currency b" {
+                ensure!(seen.sounds.iter().any(|s|s.starts_with("AnimoriSounds/")&&s.ends_with(".wav")),"Targeted override missing.");
+            } else {
+                ensure!(seen.sounds==row.sounds,"Unrelated tier {} changed.",row.id);
+            }
+        }
+        work.reset_tier_sound("currency b")?;
+        work.install(&input,target.path())?;
+        let reverted=Input::local(&managed)?.tiers();
+        ensure!(before.iter().all(|old|reverted.iter().any(|new|new.id==old.id&&new.sounds==old.sounds)),"Tier reset did not restore the original alerts.");
+        ensure!(std::fs::read(&installed)?==official_text,"Official filter was replaced.");
+        println!("Public original preserved; Currency B override, unrelated tiers and reset verified in disposable profile.");
+        Ok(())
+    })().map_err(|e|e.to_string())
+}
+
 pub fn build_pack(
     filter: &Path,
     approved_sounds: &Path,
@@ -402,12 +459,18 @@ pub fn build_pack(
 }
 
 pub fn fixture_install(root: &Path) -> Result<(u32, PathBuf)> {
-    let pack = Bundle {
+    fixture_version(root, 1)
+}
+pub fn fixture_version(root: &Path, version: u32) -> Result<(u32, PathBuf)> {
+    let mut pack = Bundle {
         filter: "Show # tier: S\n  BaseType \"Divine Orb\"\n  CustomAlertSound \"Demo.mp3\" 80\n"
             .into(),
         sounds: BTreeMap::from([("Demo.mp3".into(), b"ID3synthetic".to_vec())]),
     };
-    Ok((1, install(root, 1, pack)?))
+    if version == 2 {
+        pack.filter.push_str("Show # tier: A\n  BaseType \"Exalted Orb\"\n  CustomAlertSound \"Demo.mp3\" 70\n");
+    }
+    Ok((version, install(root, version, pack)?))
 }
 
 #[cfg(test)]

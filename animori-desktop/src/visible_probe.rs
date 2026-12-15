@@ -137,7 +137,16 @@ pub unsafe fn show_capture(hwnd: HWND, path: &Path, paints: &AtomicUsize,
     GdiFlush();
     let p = std::slice::from_raw_parts(bits.cast::<u8>(), (w * h * 4) as usize);
     let variegated = p.chunks_exact(4).any(|c| c[..3] != p[..3]);
-    let rgb: Vec<u8> = p.chunks_exact(4).flat_map(|c| [c[2], c[1], c[0]]).collect();
+    // Non-window cutouts show neutral backing, not the printer's white page.
+    // Proof captures no real desktop. Copy every actual window pixel as-is.
+    let region=CreateRectRgn(0,0,1,1);
+    let shaped=!region.is_null() && GetWindowRgn(hwnd,region)!=0;
+    let rgb:Vec<u8>=p.chunks_exact(4).enumerate().flat_map(|(i,c)| {
+        if shaped && PtInRegion(region,(i % w as usize) as i32,(i / w as usize) as i32)==0 {
+            [0x20,0x1d,0x1e]
+        } else {[c[2],c[1],c[0]]}
+    }).collect();
+    if !region.is_null(){DeleteObject(region);}
     SelectObject(dc, old);
     DeleteObject(image as _);
     DeleteDC(dc);

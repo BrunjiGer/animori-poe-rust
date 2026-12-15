@@ -82,7 +82,10 @@ fn synthetic_rows() -> Vec<[String; 2]> {
         ("unique-base", "Demo Splinter\x1fDiamond"),
         ("unique-base", "Demo Prism\x1fDiamond"),
         ("unique-base", "Demo Other\x1fTime-Lost Diamond"),
-        ("explicit.demo_blocked", "You take #% of damage from Blocked Hits"),
+        (
+            "explicit.demo_blocked",
+            "You take #% of damage from Blocked Hits",
+        ),
         ("base", "Ancestral Sword"),
         ("base", "Siege Crossbow"),
         ("base", "Extravagant Crossbow"),
@@ -109,11 +112,19 @@ fn synthetic_rows() -> Vec<[String; 2]> {
         (ATTACK_IDS[1], "Adds # to # Cold Damage to Attacks"),
         (ATTACK_IDS[2], "Adds # to # Lightning Damage to Attacks"),
         (WEAPON_IDS[1], "Adds # to # Cold Damage"),
-    ].into_iter().map(|(id, label)| [id.into(), label.into()]).collect()
+    ]
+    .into_iter()
+    .map(|(id, label)| [id.into(), label.into()])
+    .collect()
 }
 static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
-    let synthetic = cfg!(test) || std::env::var_os("ANIMORI_SOURCE_FIXTURES").is_some_and(|v| v=="1");
-    let rows = if synthetic { synthetic_rows() } else { local_rows().unwrap_or_default() };
+    let synthetic =
+        cfg!(test) || std::env::var_os("ANIMORI_SOURCE_FIXTURES").is_some_and(|v| v == "1");
+    let rows = if synthetic {
+        synthetic_rows()
+    } else {
+        local_rows().unwrap_or_default()
+    };
     let mut c = Catalog {
         bases: Vec::new(),
         types: HashMap::new(),
@@ -150,10 +161,14 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
 });
 
 pub fn unique_names_for_base(base: &str) -> Vec<&'static str> {
-    let mut names: Vec<_> = CATALOG.named_bases.iter().filter_map(|entry| {
-        let (name, ty) = entry.split_once('\u{1f}')?;
-        ty.eq_ignore_ascii_case(base).then_some(name)
-    }).collect();
+    let mut names: Vec<_> = CATALOG
+        .named_bases
+        .iter()
+        .filter_map(|entry| {
+            let (name, ty) = entry.split_once('\u{1f}')?;
+            ty.eq_ignore_ascii_case(base).then_some(name)
+        })
+        .collect();
     names.sort_unstable();
     names.dedup();
     names
@@ -212,6 +227,8 @@ struct PriceMod {
     upper: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tier: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    affix: Option<String>,
 }
 impl PriceMod {
     fn new(id: &str, caption: &str, roll: Option<f64>, auto: bool, actual: Option<&str>) -> Self {
@@ -224,6 +241,7 @@ impl PriceMod {
             lower: None,
             upper: None,
             tier: None,
+            affix: None,
         }
     }
 }
@@ -356,12 +374,42 @@ fn parse(text: &str) -> Option<Item> {
             None,
         ));
     }
+    // Use only an explicit marker (or the advanced tooltip's Vaal unique affix).
+    // Absence of a marker is not proof that the item is unmutated.
+    if unique {
+        let status = if rest.contains(&"Not Cultivated Vaal Unique") {
+            Some(false)
+        } else if rest.contains(&"Cultivated Vaal Unique")
+            || rest.iter().any(|r| r.starts_with("{ Vaal Unique Modifier"))
+        {
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(cultivated) = status {
+            mods.push(PriceMod::new(
+                if cultivated {
+                    "misc_filters.mutated:true"
+                } else {
+                    "misc_filters.mutated:false"
+                },
+                if cultivated {
+                    "Cultivated Vaal Unique"
+                } else {
+                    "Not Cultivated Vaal Unique"
+                },
+                None,
+                false,
+                None,
+            ));
+        }
+    }
     if unidentified {
         mods.push(PriceMod::new(
             "misc_filters.identified:false",
             "Unidentified only",
             None,
-            unique,
+            false,
             None,
         ));
     }
@@ -465,14 +513,23 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
     let mut advanced_tier = None;
     let mut aggregate_elemental = None;
     let mut elemental_by_type = [0.0; 3];
+    let mut side = None;
     for raw in lines {
         let raw = raw.trim();
         if raw.starts_with("----") {
             in_requires = false;
             advanced_tier = None;
+            side = None;
             continue;
         }
         if raw.starts_with('{') {
+            side = if raw.contains("Prefix Modifier") {
+                Some("P")
+            } else if raw.contains("Suffix Modifier") {
+                Some("S")
+            } else {
+                None
+            };
             advanced_tier = raw
                 .split_once("Tier:")
                 .and_then(|(_, s)| numbers(s).next())
@@ -485,6 +542,26 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
         if let Some((prop, val)) = split_header(raw) {
             if matches!(prop, "Requirements" | "Requires") && val.is_empty() {
                 in_requires = true;
+                continue;
+            }
+            if prop == "Sockets"
+                && !val.is_empty()
+                && val.split_whitespace().all(|slot| slot == "S")
+            {
+                let n = val.split_whitespace().count();
+                if (1..=6).contains(&n)
+                    && !out
+                        .iter()
+                        .any(|m: &PriceMod| m.id == "equipment_filters.rune_sockets")
+                {
+                    out.push(PriceMod::new(
+                        "equipment_filters.rune_sockets",
+                        "Rune sockets",
+                        Some(n as f64),
+                        n >= 3,
+                        Some(raw),
+                    ));
+                }
                 continue;
             }
             let separated = val.replace(['-', '–', '—'], " ");
@@ -647,6 +724,7 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
             .unwrap_or_else(|| template.into());
         let mut choice = PriceMod::new(id, &cap, roll, false, Some(raw));
         choice.tier = advanced_tier;
+        choice.affix = side.map(str::to_owned);
         if let Some(value) = roll {
             let groups: Vec<_> = ROLL_RANGE
                 .captures_iter(&cut)
@@ -716,6 +794,12 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
             "pseudo.pseudo_total_lightning_resistance",
             "Total lightning resistance",
             res[2],
+            false,
+        ),
+        (
+            "pseudo.pseudo_total_attributes",
+            "Total to Attributes",
+            attr.iter().sum::<f64>(),
             false,
         ),
         (
@@ -806,8 +890,15 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
             ),
         )
     }
+    // A repeated stat ID is not necessarily the first displayed roll.
+    // There is no verified aggregate rule here. Keep the clipboard text
+    // for display in the desktop; don't send an arbitrary occurrence.
     let mut seen = HashSet::new();
-    out.retain(|m| seen.insert(m.id.clone()));
+    let repeated: HashSet<_> = out
+        .iter()
+        .filter_map(|m| (!seen.insert(m.id.clone())).then_some(m.id.clone()))
+        .collect();
+    out.retain(|m| !repeated.contains(&m.id));
     out
 }
 
@@ -1011,7 +1102,7 @@ fn build(item: &Item, selected: &[Choice], exact_base: bool, in_person: bool) ->
                     // affix checked without bounds, an empty property object proves nothing.
                     if section == "misc_filters"
                         && let Some((field, option)) = field.split_once(':')
-                        && matches!(field, "corrupted" | "identified" | "mirrored")
+                        && matches!(field, "corrupted" | "identified" | "mirrored" | "mutated")
                         && matches!(option, "true" | "false")
                     {
                         filter[section]["filters"][field]["option"] = json!(option);
@@ -1042,6 +1133,18 @@ fn link(league: &str, envelope: &Value) -> Result<String, String> {
         .get("query")
         .filter(|v| v.is_object())
         .ok_or("missing query")?;
+    // Synthetic fixture IDs are never handed off as if they were GGG filters.
+    if query["stats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group["filters"].as_array())
+        .flatten()
+        .filter_map(|row| row["id"].as_str())
+        .any(|id| id.contains(".demo_"))
+    {
+        return Err("Sample criteria cannot be sent to official trade.".into());
+    }
     if league.is_empty() || league.len() > 150 {
         return Err("invalid league".into());
     }
@@ -1391,7 +1494,10 @@ mod tests {
                 .iter()
                 .any(|x| x.id == "misc_filters.gem_level" && x.roll == Some(19.))
         );
-        let unique = parse("Item Class: Shields\nRarity: Unique\nDemo Sentinel\nRunemastered Demo Tower\n--------").unwrap();
+        let unique = parse(
+            "Item Class: Shields\nRarity: Unique\nDemo Sentinel\nRunemastered Demo Tower\n--------",
+        )
+        .unwrap();
         let query = build(&unique, &[], true, false);
         assert_eq!(query["query"]["name"], "Demo Sentinel");
         assert_eq!(query["query"]["type"], "Runemastered Demo Tower");
@@ -1422,16 +1528,23 @@ mod tests {
     }
     #[test]
     fn unnamed_diamond_search_is_unique_and_exact_base() {
-        let diamond = parse("Item Class: Jewels\nRarity: Unique\nDiamond\n--------\nUnidentified").unwrap();
+        let diamond =
+            parse("Item Class: Jewels\nRarity: Unique\nDiamond\n--------\nUnidentified").unwrap();
         assert!(diamond.unidentified);
         let names = unique_names_for_base(&diamond.base);
         assert!(names.contains(&"Demo Splinter") && names.contains(&"Demo Prism"));
         assert!(!names.contains(&"Demo Other"));
         let q = build(&diamond, &[], true, false);
         assert_eq!(q["query"]["type"], "Diamond");
-        assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "unique");
+        assert_eq!(
+            q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+            "unique"
+        );
         assert!(q["query"]["name"].is_null());
-        let named = Item {name: Some("Demo Splinter".into()), ..diamond};
+        let named = Item {
+            name: Some("Demo Splinter".into()),
+            ..diamond
+        };
         let q = build(&named, &[], true, false);
         assert_eq!(q["query"]["name"], "Demo Splinter");
         assert_eq!(q["query"]["type"], "Diamond");
@@ -1440,12 +1553,21 @@ mod tests {
     #[test]
     fn blocked_hit_stat_preserves_max_only() {
         let shield = parse("Item Class: Shields\nRarity: Unique\nSvalinn\nCrucible Tower Shield\n--------\nYou take 2% of damage from Blocked Hits").unwrap();
-        let f = shield.mods.iter().find(|m|m.roll==Some(2.)).unwrap();
+        let f = shield.mods.iter().find(|m| m.roll == Some(2.)).unwrap();
         assert_eq!(f.id, "explicit.demo_blocked");
-        let q = build(&shield, &[Choice {id:f.id.clone(), min:None, max:Some(2.0)}], true, false);
+        let q = build(
+            &shield,
+            &[Choice {
+                id: f.id.clone(),
+                min: None,
+                max: Some(2.0),
+            }],
+            true,
+            false,
+        );
         let v = &q["query"]["stats"][0]["filters"][0]["value"];
         assert!(v["min"].is_null());
-        assert_eq!(v["max"].as_f64(),Some(2.0));
+        assert_eq!(v["max"].as_f64(), Some(2.0));
     }
 
     #[test]
@@ -1468,4 +1590,16 @@ mod tests {
 
 pub fn request(input: Value) -> Result<Value, String> {
     execute(serde_json::from_value(input).map_err(|e| e.to_string())?)
+}
+#[cfg(test)]
+#[test]
+fn source_fixture_filters_are_never_sent_to_official_trade() {
+    let criteria = json!({"query":{"stats":[{"type":"and","filters":[{"id":"explicit.demo_life","value":{"min":60}}]}]}});
+    assert!(link("Preview", &criteria).is_err());
+    let no_stat = json!({"query":{"name":"Manual Example","stats":[{"type":"and","filters":[]}]}});
+    assert!(
+        link("Preview", &no_stat)
+            .unwrap()
+            .starts_with("https://www.pathofexile.com/trade2/search/poe2/")
+    );
 }
