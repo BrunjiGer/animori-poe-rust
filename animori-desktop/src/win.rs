@@ -1580,9 +1580,12 @@ impl App {
             Read::Text(_) => ("Expedition".to_owned(), if labels.iter().any(|l| l.caption.ends_with(" ea")) { "stack total unless marked ea" } else { "stack total" }),
         };
         let recognized = crate::price_flow::read_count(read);
+        let loading = self.pricing.is_loading();
         let suffix = match labels.len() {
+            n if loading && n < recognized && matches!(read, Read::Ritual(_)) =>
+                format!("Loading prices ({n}/{recognized})"),
             0 if recognized == 0 => "nothing recognized".into(),
-            0 if self.pricing.state(Instant::now()) == Some("Checking prices.") => "checking prices".into(),
+            0 if loading => "checking prices".into(),
             0 if self.settings.overlay_floor > 0.0 => "no estimates shown".into(),
             0 => "no estimates available".into(),
             n => format!("{n}/{recognized} estimated · {basis}"),
@@ -1788,6 +1791,17 @@ impl App {
             crate::ritual_model::Cell { name: Some("Unknown".into()), rect, confidence: 0.0 },
         ], placement: Some(rect), corroborated: true });
         let (ritual_display, ritual_header) = self.scan_display(&ritual);
+        if self.pricing.request(&req, Instant::now()) != Decision::Start {
+            return false;
+        }
+        let (cold_labels, cold_header) = self.scan_display(&ritual);
+        self.pricing.complete(None, Instant::now());
+        if cold_labels.len() != ritual_display.len() || !cold_header.caption.contains(&format!("Loading prices ({}/2)",cold_labels.len()))
+            || cold_header.caption.contains("estimated")
+        {
+            eprintln!("Partial Ritual cache looked like a completed estimate ({} vs {}, {:?})",cold_labels.len(),ritual_display.len(),cold_header.caption);
+            return false;
+        }
         if displayed.len() != 2 || !header.caption.contains("Expedition") || !header.caption.contains("stack total")
             || ritual_display.len() != 1 || ritual_display[0].caption != "3.00 c"
             || !ritual_header.caption.contains("Ritual · 1/2 estimated · each")

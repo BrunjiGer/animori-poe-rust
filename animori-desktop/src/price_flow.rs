@@ -112,6 +112,7 @@ impl Flow {
             self.queued.take()
         }
     }
+    pub fn is_loading(&self) -> bool { self.busy }
     pub fn state(&self, now: Instant) -> Option<&str> {
         if self.busy {
             Some("Checking prices…")
