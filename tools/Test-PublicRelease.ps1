@@ -1,11 +1,11 @@
 
-param([Parameter(Mandatory)][string]$Release,[Parameter(Mandatory)][string]$ProofRoot)
+param([Parameter(Mandatory)][string]$Release,[Parameter(Mandatory)][string]$ProofRoot,[ValidatePattern('^v1\.9\.0-preview\.[1-9][0-9]{0,8}$')][string]$BaseTag='v1.9.0-preview.22', [string]$UpdateRelease, [ValidatePattern('^v1\.9\.0-preview\.[1-9][0-9]{0,8}$')][string]$UpdateTag='v1.9.0-preview.23')
 $ErrorActionPreference='Stop'
 Push-Location -LiteralPath (Split-Path $PSScriptRoot)
 $root=(New-Item -ItemType Directory -Path $ProofRoot).FullName
 $setup=(Get-Item -LiteralPath (Join-Path $Release 'AnimoriPoe-Setup-win-x64.exe')).FullName
 $app=(Get-Item -LiteralPath (Join-Path $Release 'AnimoriPoe-App-win-x64.exe')).FullName
-$tag='v1.9.0-preview.22'; $next='v1.9.0-preview.23'
+$tag=$BaseTag; $next=$UpdateTag; $baseNumber=[int]($tag.Split('.')[-1])
 $target=Join-Path ([IO.Path]::GetFullPath($env:CARGO_TARGET_DIR,(Get-Location).Path)) 'debug'
 $vars=@{}
 foreach($n in 'ANIMORI_RELEASE_TAG','ANIMORI_SETUP_EMBED','ANIMORI_EMBED_SHA256','ANIMORI_DISTRIBUTION_TEST','LOCALAPPDATA'){
@@ -47,7 +47,7 @@ public static class AnimoriIsolatedInstall {
   [DllImport("kernel32")] private static extern uint WaitForSingleObject(IntPtr p, uint ms);
   [DllImport("kernel32")] private static extern bool GetExitCodeProcess(IntPtr p,out uint ret);
   [DllImport("kernel32")] private static extern bool TerminateProcess(IntPtr p,uint status);
-  public static string Install(string exe,string cwd) {
+  public static string Install(string exe,string cwd,string expectedTag) {
     var desktop = "AnimoriInstall" + Guid.NewGuid().ToString("N");
     var d=CreateDesktop(desktop,IntPtr.Zero,IntPtr.Zero,0,0x1ff,IntPtr.Zero);
     if(d==IntPtr.Zero) throw new Exception("Disposable desktop creation failed");
@@ -79,7 +79,7 @@ public static class AnimoriIsolatedInstall {
           var text=body.ToString();
           if(text.Contains("Install Animori Poe for this Windows user?") && dialogs.Count==0) {
              responses.Add(w);dialogs.Add("Accepted actual setup confirmation");PostMessage(w,0x0111,(IntPtr)6,IntPtr.Zero);
-          } else if(text.Contains("Installed v1.9.0-preview.22") && dialogs.Count==1) {
+          } else if(text.Contains("Installed "+expectedTag) && dialogs.Count==1) {
              responses.Add(w);dialogs.Add("Verified completion and declined launching the app");PostMessage(w,0x0111,(IntPtr)7,IntPtr.Zero);
           } else if(text.Length>15) throw new Exception("Unexpected installer dialog: "+text);
           return true;
@@ -119,10 +119,10 @@ function New-Metadata($file,$Tag,$immutable,$dest) {
 try {
   # The production setup is invoked exactly through its confirmation, with no shortcut and no runtime launch in this isolated test.
   $env:LOCALAPPDATA=(New-Item -ItemType Directory -Path (Join-Path $root 'production-profile')).FullName
-  [AnimoriIsolatedInstall]::Install($setup,$root)
+  [AnimoriIsolatedInstall]::Install($setup,$root,$tag)
   $installed=Join-Path $env:LOCALAPPDATA 'Programs/AnimoriPoe'
   $state=Get-Content -LiteralPath (Join-Path $installed 'release-state.json') -Raw|ConvertFrom-Json
-  if($state.active.tag -ne $tag -or $state.highest -ne 22){throw 'Wrong initial active release.'}
+  if($state.active.tag -ne $tag -or $state.highest -ne $baseNumber){throw 'Wrong initial active release.'}
   $installedApp=Join-Path $installed "versions/$tag/AnimoriPoe-App-win-x64.exe"
   if((Get-FileHash -LiteralPath $app).Hash -ne (Get-FileHash -LiteralPath $installedApp).Hash){throw 'Installed payload differs from published payload.'}
   $null=Invoke-Proof $installedApp @('--distribution-health',$tag) 0
@@ -131,10 +131,15 @@ try {
   # The harness-only setup injects public-looking GitHub JSON without network or UI.
   # This feature is never compiled into the shipped setup.
   Remove-Item Env:ANIMORI_SETUP_EMBED,Env:ANIMORI_EMBED_SHA256 -ErrorAction SilentlyContinue
+  if ($UpdateRelease) {
+    $newApp=(Get-Item -LiteralPath (Join-Path $UpdateRelease 'AnimoriPoe-App-win-x64.exe')).FullName
+    $null=Invoke-Proof $newApp @('--distribution-health',$next) 0
+  } else {
   $env:ANIMORI_RELEASE_TAG=$next
   cargo build --locked --offline -p animori-desktop --bin animori-desktop
   if($LASTEXITCODE){throw 'Fixture app failed to build.'}
   $newApp=Join-Path $root 'LocalFixture-Next.exe'; Copy-Item -LiteralPath (Join-Path $target 'animori-desktop.exe') -Destination $newApp
+  }
   $env:ANIMORI_RELEASE_TAG=$tag
   $env:ANIMORI_SETUP_EMBED=$app
   $env:ANIMORI_EMBED_SHA256=(Get-FileHash -LiteralPath $app).Hash.ToLowerInvariant()

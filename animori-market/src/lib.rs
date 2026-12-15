@@ -79,6 +79,10 @@ fn synthetic_rows() -> Vec<[String; 2]> {
         ("base", "Gold Ring"),
         ("base", "Runemastered Demo Tower"),
         ("unique-base", "Demo Sentinel\x1fRunemastered Demo Tower"),
+        ("unique-base", "Demo Splinter\x1fDiamond"),
+        ("unique-base", "Demo Prism\x1fDiamond"),
+        ("unique-base", "Demo Other\x1fTime-Lost Diamond"),
+        ("explicit.demo_blocked", "You take #% of damage from Blocked Hits"),
         ("base", "Ancestral Sword"),
         ("base", "Siege Crossbow"),
         ("base", "Extravagant Crossbow"),
@@ -1421,15 +1425,15 @@ mod tests {
         let diamond = parse("Item Class: Jewels\nRarity: Unique\nDiamond\n--------\nUnidentified").unwrap();
         assert!(diamond.unidentified);
         let names = unique_names_for_base(&diamond.base);
-        assert!(names.contains(&"From Nothing") && names.contains(&"Megalomaniac"));
-        assert!(!names.contains(&"Against the Darkness"));
+        assert!(names.contains(&"Demo Splinter") && names.contains(&"Demo Prism"));
+        assert!(!names.contains(&"Demo Other"));
         let q = build(&diamond, &[], true, false);
         assert_eq!(q["query"]["type"], "Diamond");
         assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "unique");
         assert!(q["query"]["name"].is_null());
-        let named = Item {name: Some("From Nothing".into()), ..diamond};
+        let named = Item {name: Some("Demo Splinter".into()), ..diamond};
         let q = build(&named, &[], true, false);
-        assert_eq!(q["query"]["name"], "From Nothing");
+        assert_eq!(q["query"]["name"], "Demo Splinter");
         assert_eq!(q["query"]["type"], "Diamond");
     }
 
@@ -1437,7 +1441,7 @@ mod tests {
     fn blocked_hit_stat_preserves_max_only() {
         let shield = parse("Item Class: Shields\nRarity: Unique\nSvalinn\nCrucible Tower Shield\n--------\nYou take 2% of damage from Blocked Hits").unwrap();
         let f = shield.mods.iter().find(|m|m.roll==Some(2.)).unwrap();
-        assert_eq!(f.id, "explicit.stat_2905515354");
+        assert_eq!(f.id, "explicit.demo_blocked");
         let q = build(&shield, &[Choice {id:f.id.clone(), min:None, max:Some(2.0)}], true, false);
         let v = &q["query"]["stats"][0]["filters"][0]["value"];
         assert!(v["min"].is_null());
