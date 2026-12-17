@@ -457,6 +457,14 @@ pub fn installed_launcher() -> Option<PathBuf> {
     let launcher = p.join(LAUNCHER);
     plain(&launcher, false).is_ok().then_some(launcher)
 }
+pub fn previous_tag(root: &Path) -> Result<Option<String>> {
+    let state = load(root)?.context("App is not installed.")?;
+    if let Some(old) = state.previous {
+        path(root, &old)?;
+        return Ok(Some(old.tag));
+    }
+    Ok(None)
+}
 pub fn highest(root: &Path) -> Result<u32> {
     Ok(load(root)?.context("App is not installed.")?.highest)
 }

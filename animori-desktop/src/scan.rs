@@ -219,13 +219,22 @@ pub fn read(shot: Shot) -> Result<Read, String> {
     if let Some(crop) = expedition_crop(&shot) {
         return recognize(crop).map(Read::Text);
     }
-    ritual.map(Read::Ritual)
-        .ok_or("Ritual, Expedition or supported stash tab not detected from this frame".into())
+    if ritual.is_some() {
+        return Err("Ritual board not confirmed. Show the full rewards panel and retry.".into());
+    }
+    if !crate::ritual::geometry::templates_present(){
+        let (width,height,origin)=(shot.width,shot.height,shot.origin);
+        let lines=recognize(shot)?;
+        if let Some(board)=crate::board_names::detect(&lines,width,height,origin){
+            return Ok(Read::Ritual(board));
+        }
+    }
+    Err("Ritual, Expedition or supported stash tab not detected from this frame".into())
 }
 fn expedition_crop(s: &Shot) -> Option<Shot> {
     static ANCHOR: std::sync::OnceLock<Option<Shot>> = std::sync::OnceLock::new();
     let a = ANCHOR
-        .get_or_init(|| png(&crate::stash::root()?.join("runeshape-page.png")).ok())
+        .get_or_init(|| png(&crate::stash::root().join("runeshape-page.png")).ok())
         .as_ref()?;
     let scale = s.height as f64 / 1440.0;
     let (mut rank, mut bound) = (0.095, None);

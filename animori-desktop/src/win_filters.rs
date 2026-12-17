@@ -67,7 +67,7 @@ unsafe extern "system" fn folder_dialog_ready(
     0
 }
 
-unsafe fn folder_dialog(owner: HWND, caption: &str, fixture: Option<&Path>) -> Option<PathBuf> {
+pub(super) unsafe fn folder_dialog(owner: HWND, caption: &str, fixture: Option<&Path>) -> Option<PathBuf> {
     let initialized = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
     if initialized < 0 {
         return None;

@@ -262,3 +262,54 @@ pub fn run(base: &Path, legacy_ui: &Path, output: &Path) -> Result<(), String> {
     );
     Ok(())
 }
+
+/// User-provided open and closed game frames, kept outside the source tree.
+pub fn current_board(open: &Path, closed: &Path) -> Result<(), String> {
+    let open = scan::png(open)?;
+    let closed = scan::png(closed)?;
+    let inventory_left = open.width as f64 * 0.64;
+    for scale in [0.75, 1., 1.25, 1.5] {
+        let frame = if scale == 1.0 {
+            open.clone()
+        } else {
+            shifted(&open, scale)
+        };
+        let scan::Read::Ritual(board) = scan::read(frame)? else {
+            return Err(format!(
+                "Open Favours were classified as another panel at {scale}."
+            ));
+        };
+        let pane = board
+            .placement
+            .ok_or_else(|| format!("No trusted Favours bounds at {scale}."))?;
+        if board.found.is_empty()
+            || pane.x < 0
+            || pane.x + pane.w >= (inventory_left * scale) as i32
+            || board.cells.iter().any(|cell| !pane.contains(cell.rect))
+        {
+            return Err(format!(
+                "Missing names or a misplaced price label: {scale}, {pane:?}, names={:?}",
+                board.found
+            ));
+        }
+        if scale == 1.0
+            && !board
+                .found
+                .iter()
+                .any(|name| name == "Omen of Greater Exaltation")
+        {
+            return Err("The original reward reference no longer recognizes its Omen.".into());
+        }
+        println!(
+            "Favours at {scale:.2}x: {} named rewards, all within {pane:?}.",
+            board.found.len()
+        );
+    }
+    if let Ok(scan::Read::Ritual(result)) = scan::read(closed) {
+        if result.placement.is_some() || !result.cells.is_empty() || !result.found.is_empty() {
+            return Err("Closed Favours produced a price layer.".into());
+        }
+    }
+    println!("Closed Favours: no prices attached to inventory/world.");
+    Ok(())
+}

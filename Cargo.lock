@@ -37,6 +37,7 @@ dependencies = [
  "flate2",
  "percent-encoding",
  "png",
+ "regex",
  "reqwest",
  "ring",
  "serde",
@@ -68,6 +69,7 @@ dependencies = [
  "flate2",
  "percent-encoding",
  "regex",
+ "ring",
  "serde",
  "serde_json",
 ]

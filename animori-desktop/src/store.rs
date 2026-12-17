@@ -129,7 +129,7 @@ pub fn checked_number(input: &str) -> Option<f64> {
         .ok()
         .filter(|x| x.is_finite() && *x >= 0.0 && *x <= 1e9)
 }
-fn read<T: DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+pub(crate) fn read<T: DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
     match fs::read(path) {
         Ok(b) => serde_json::from_slice(b.strip_prefix(&[239, 187, 191]).unwrap_or(&b))
             .map_err(io::Error::other),
@@ -137,7 +137,7 @@ fn read<T: DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
         Err(e) => Err(e),
     }
 }
-fn write<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+pub(crate) fn write<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p)?;
     }
@@ -186,7 +186,7 @@ impl Store {
             .file_name()
             .is_some_and(|n| n.to_string_lossy().starts_with("animori-ui-dryrun-"))
         {
-            for name in ["settings.json", "farm-ledger.json", "economy-preview.json"] {
+            for name in ["settings.json", "farm-ledger.json", "economy-preview.json", "tools.json", "wealth.json"] {
                 let _ = fs::remove_file(self.dir.join(name));
             }
             let _ = fs::remove_dir(&self.dir);

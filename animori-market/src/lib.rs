@@ -10,6 +10,8 @@ use std::{
     io::Write,
     sync::LazyLock,
 };
+mod unique_stats;
+mod catalog_shape;
 
 const TOTAL: &str = "pseudo.pseudo_total_elemental_resistance";
 const FLAT: &str = "sum.elemental_attacks";
@@ -44,108 +46,45 @@ static CAPTION_HEAD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[+-]?#%?\s+(?:to\s+)?").unwrap());
 static CAPTION_RANGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)#\s+to\s+#\s*").unwrap());
 
+fn trade_key(s:&str)->String {
+    use std::fmt::Write;
+    let digest=ring::digest::digest(&ring::digest::SHA256,s.as_bytes());
+    let mut key=String::with_capacity(32);
+    for b in &digest.as_ref()[..16] {write!(&mut key,"{b:02x}").unwrap();}
+    key
+}
 struct Catalog {
+    data:Vec<(String,String,Vec<Option<f64>>,String)>,
     bases: Vec<(String, String)>,
     types: HashMap<String, String>,
     named_bases: HashSet<String>,
     ids: HashMap<String, Option<String>>,
+    scope_ids: HashMap<String, HashSet<String>>,
     captions: HashMap<String, String>,
 }
-fn local_rows() -> Option<Vec<[String; 2]>> {
-    use std::io::Read;
-    let p = std::path::PathBuf::from(std::env::var_os("ANIMORI_LOCAL_CATALOG_GZ")?);
-    if !p.is_absolute() {
-        return None;
-    }
-    let file = std::fs::File::open(p).ok()?;
-    if file.metadata().ok()?.len() > 16 * 1024 * 1024 {
-        return None;
-    }
-    let cap = 64 * 1024 * 1024;
-    let mut payload = Vec::new();
-    GzDecoder::new(file)
-        .take((cap + 1) as u64)
-        .read_to_end(&mut payload)
-        .ok()?;
-    if payload.len() > cap {
-        return None;
-    }
-    serde_json::from_slice(&payload).ok()
-}
-
-// Handwritten fixture rows only, not a game catalogue. Test IDs intentionally do not address trade.
-fn synthetic_rows() -> Vec<[String; 2]> {
-    [
-        ("base", "Gold Ring"),
-        ("base", "Runemastered Demo Tower"),
-        ("unique-base", "Demo Sentinel\x1fRunemastered Demo Tower"),
-        ("unique-base", "Demo Splinter\x1fDiamond"),
-        ("unique-base", "Demo Prism\x1fDiamond"),
-        ("unique-base", "Demo Other\x1fTime-Lost Diamond"),
-        (
-            "explicit.demo_blocked",
-            "You take #% of damage from Blocked Hits",
-        ),
-        ("base", "Ancestral Sword"),
-        ("base", "Siege Crossbow"),
-        ("base", "Extravagant Crossbow"),
-        ("base", "Waystone (Tier 15)"),
-        ("market-type", "Uncut Skill Gem (Level 19)"),
-        ("unique-base", "Blackheart\x1fIron Ring"),
-        ("unique-base", "Demo Carver\x1fTwilight Longsword"),
-        ("explicit.demo_life", "+# to maximum Life"),
-        ("explicit.demo_fire", "+#% to Fire Resistance"),
-        ("explicit.demo_cold", "+#% to Cold Resistance"),
-        ("explicit.demo_chaos", "+#% to Chaos Resistance"),
-        ("implicit.demo_fire", "+#% to Fire Resistance"),
-        ("implicit.demo_cold", "+#% to Cold Resistance"),
-        ("explicit.demo_str", "+# to Strength"),
-        ("explicit.demo_res", "+#% to all Elemental Resistances"),
-        ("explicit.demo_asp", "#% increased Attack Speed"),
-        ("explicit.demo_phys", "#% increased Physical Damage"),
-        ("explicit.demo_firedps", "Adds # to # Fire Damage"),
-        ("explicit.demo_flatphys", "Adds # to # Physical Damage"),
-        ("explicit.demo_acc", "+# to Accuracy Rating"),
-        ("explicit.demo_crit", "#% increased Critical Hit Chance"),
-        ("explicit.demo_melee", "+# to Level of all Melee Skills"),
-        (ATTACK_IDS[0], "Adds # to # Fire Damage to Attacks"),
-        (ATTACK_IDS[1], "Adds # to # Cold Damage to Attacks"),
-        (ATTACK_IDS[2], "Adds # to # Lightning Damage to Attacks"),
-        (WEAPON_IDS[1], "Adds # to # Cold Damage"),
-    ]
-    .into_iter()
-    .map(|(id, label)| [id.into(), label.into()])
-    .collect()
-}
 static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
-    let synthetic =
-        cfg!(test) || std::env::var_os("ANIMORI_SOURCE_FIXTURES").is_some_and(|v| v == "1");
-    let rows = if synthetic {
-        synthetic_rows()
-    } else {
-        local_rows().unwrap_or_default()
-    };
+    type IndexRow=(String,String,String,String,Vec<Option<f64>>,String);
+    let (types,pairs,rows):(Vec<String>,Vec<String>,Vec<IndexRow>) =
+        serde_json::from_reader(GzDecoder::new(&include_bytes!("trade-keys.gz")[..]))
+            .expect("public trading identifiers");
     let mut c = Catalog {
+        data:Vec::new(),
         bases: Vec::new(),
         types: HashMap::new(),
         named_bases: HashSet::new(),
         ids: HashMap::new(),
+        scope_ids: HashMap::new(),
         captions: HashMap::new(),
     };
-    for [id, line] in rows {
-        if id == "base" || id == "market-type" {
-            c.types.insert(line.to_lowercase(), line.clone());
-            if id == "base" {
-                c.bases.push((format!(" {} ", line.to_lowercase()), line));
-            }
-            continue;
-        }
-        if id == "unique-base" {
-            c.named_bases.insert(line);
-            continue;
-        }
-        let (kind, _) = id.split_once('.').unwrap_or(("", ""));
-        let key = format!("{kind}|{}", normalize(&line));
+    for line in types {
+        c.types.insert(line.to_lowercase(), line.clone());
+        c.bases.push((format!(" {} ", line.to_lowercase()), line));
+    }
+    c.named_bases.extend(pairs);
+    for (id,key,plain,fixed,slots,multi) in rows {
+        if !fixed.is_empty() || !multi.is_empty() {c.data.push((id.clone(),fixed,slots,multi));}
+        c.scope_ids.entry(if plain.is_empty(){key.clone()}else{plain}).or_default().insert(id.clone());
+        c.captions.entry(id.clone()).or_insert_with(||key.clone());
         c.ids
             .entry(key)
             .and_modify(|known| {
@@ -154,26 +93,58 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
                 }
             })
             .or_insert_with(|| Some(id.clone()));
-        c.captions.entry(id).or_insert(line);
+
     }
     c.bases.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     c
 });
 
+/// Exact public identifier, with no nearest-name or base-only fallback.
+pub fn exact_unique_label(text:&str)->Option<&'static str>{
+    static NAMES:LazyLock<HashSet<&'static str>>=LazyLock::new(|| CATALOG.named_bases.iter()
+        .filter_map(|s|s.split_once('\x1f').map(|v|v.0)).filter(|s|*s!="INCOMPLETE").collect());
+    NAMES.get(text.trim()).copied()
+}
 pub fn unique_names_for_base(base: &str) -> Vec<&'static str> {
-    let mut names: Vec<_> = CATALOG
-        .named_bases
-        .iter()
-        .filter_map(|entry| {
-            let (name, ty) = entry.split_once('\u{1f}')?;
-            ty.eq_ignore_ascii_case(base).then_some(name)
-        })
-        .collect();
+    let mut names: Vec<_> = CATALOG.named_bases.iter().filter_map(|entry| {
+        let (name, ty) = entry.split_once('\u{1f}')?;
+        ty.eq_ignore_ascii_case(base).then_some(name)
+    }).collect();
     names.sort_unstable();
     names.dedup();
     names
 }
 
+/// Exact identity only: an upgrade sharing a name with its ordinary base is
+/// a separate member, not proof for another base or for the item's modifiers.
+pub fn unique_pair_in_index(name: &str, base: &str) -> bool {
+    let base = known_type(base).unwrap_or(base);
+    CATALOG.named_bases.contains(&format!("{name}\u{1f}{base}"))
+}
+
+// The advanced clipboard may place source metadata in a dedicated header
+// instead of repeating the parenthesized tag on the value line. Only use
+// known labels; a new or translated header is not evidence for another ID.
+fn clipboard_modifier_group(raw: &str) -> Option<&'static str> {
+    if !raw.ends_with('}') { return None; }
+    let body = raw.strip_prefix('{')?.strip_suffix('}')?.trim();
+    [
+        ("Implicit Modifier","implicit"),("Prefix Modifier","explicit"),
+        ("Suffix Modifier","explicit"),("Unique Modifier","explicit"),
+        ("Explicit Modifier","explicit"),("Rune Modifier","rune"),
+        ("Enchant Modifier","enchant"),("Desecrated Modifier","desecrated"),
+        ("Fractured Modifier","fractured"),("Crafted Modifier","crafted"),
+        ("Fractured Prefix Modifier","fractured"),("Fractured Suffix Modifier","fractured"),
+        ("Crafted Prefix Modifier","crafted"),("Crafted Suffix Modifier","crafted"),
+    ].into_iter().find_map(|(prefix,kind)| {
+        let rest=body.strip_prefix(prefix)?;
+        (rest.is_empty() || rest.starts_with([' ', '\t', ':', '—', '–', '-'])).then_some(kind)
+    })
+}
+fn unqualified_scope(s: &str) -> &str {
+    [" (local)"," (global)"," (на предмете)"," (глобальный)"]
+        .into_iter().find_map(|suffix|s.strip_suffix(suffix)).unwrap_or(s)
+}
 fn normalize(s: &str) -> String {
     s.replace("+#", "#")
         .replace("-#", "#")
@@ -209,9 +180,21 @@ struct Item {
     corrupted: bool,
     #[serde(default)]
     unidentified: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    explicitly_untradeable: bool,
     #[serde(default)]
     mods: Vec<PriceMod>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blocked_mods: Vec<BlockedMod>,
 }
+fn is_false(v: &bool) -> bool { !v }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+enum BlockReason { Ambiguous, UnknownClass, UnverifiedScope, Duplicate, UnknownSource, UnverifiedVariant }
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all="PascalCase")]
+struct BlockedMod { actual: String, reason: BlockReason }
+
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -287,7 +270,16 @@ fn category(value: &str) -> Option<String> {
             "sceptres" => "weapon.sceptre",
             "spears" => "weapon.spear",
             "talismans" => "weapon.talisman",
-            "daggers" => "weapon.dagger",
+            "daggers" | "кинжалы" => "weapon.dagger",
+            "claws" => "weapon.claw", "flails" => "weapon.flail",
+            "fishing rods" => "weapon.rod", "traps" => "weapon.trap",
+            "relics" | "sanctum relics" | "реликвии" => "sanctum.relic",
+            "map fragments" => "map.fragment", "breachstones" => "map.breachstone",
+            "ultimatums" | "inscribed ultimatums" => "map.ultimatum",
+            "trial coins" | "baryas" => "map.barya", "pinnacle keys" => "map.bosskey",
+            "divination cards" => "card", "omens" => "currency.omen",
+            "runes" => "currency.rune", "soul cores" => "currency.soulcore",
+            "idols" => "currency.idol", "socketables" | "augments" => "currency.socketable",
             "jewels" | "самоцветы" => "jewel",
             "waystones" | "путевые камни" => "map.waystone",
             "tablets" | "precursor tablets" | "планшеты" => "map.tablet",
@@ -295,7 +287,7 @@ fn category(value: &str) -> Option<String> {
                 "map.logbook"
             }
             "skill gems" | "камни умений" => "gem.activegem",
-            "support gems" | "камни поддержки" => "gem.supportgem",
+            "support gems" | "lineage support gems" | "камни поддержки" => "gem.supportgem",
             "meta gems" => "gem.metagem",
             "uncut gems" => "gem",
             "charms" => "flask.charm",
@@ -353,9 +345,18 @@ fn parse(text: &str) -> Option<Item> {
     let rest: Vec<_> = lines.take(500).collect();
     let corrupted = rest
         .iter()
-        .any(|s| matches!(*s, "Corrupted" | "Double Corrupted"));
+        .any(|s| matches!(*s, "Corrupted" | "Double Corrupted" | "Осквернено" | "Осквернён" | "Осквернённый"));
     let unidentified = rest.contains(&"Unidentified");
-    let mut mods = read_mods(rest.iter().copied());
+    // A missing trade identity says nothing about tradability. Trust only
+    // an explicit, whole-line item restriction from the copied tooltip.
+    let explicitly_untradeable = rest.iter().any(|s| matches!(*s,"Untradeable" | "Cannot be traded"));
+    let proven_unique_source = unique && !unidentified
+        && !rest.iter().any(|s| *s == "Cultivated Vaal Unique" || s.starts_with("{ Vaal Unique Modifier"));
+    let identity = match heading.as_slice() {
+        [n, b] if proven_unique_source => Some((*n, *b)),
+        _ => None,
+    };
+    let (mut mods,blocked_mods) = read_mods_with_item(rest.iter().copied(), identity, cat.as_deref(), unique);
     mods.retain(|m| m.id != "misc_filters.gem_sockets" || gem);
     if (rare || unique || rarity == "Normal" || gem) && cat.as_deref() != Some("map.waystone") {
         mods.push(PriceMod::new(
@@ -377,30 +378,14 @@ fn parse(text: &str) -> Option<Item> {
     // Use only an explicit marker (or the advanced tooltip's Vaal unique affix).
     // Absence of a marker is not proof that the item is unmutated.
     if unique {
-        let status = if rest.contains(&"Not Cultivated Vaal Unique") {
-            Some(false)
-        } else if rest.contains(&"Cultivated Vaal Unique")
-            || rest.iter().any(|r| r.starts_with("{ Vaal Unique Modifier"))
-        {
-            Some(true)
-        } else {
-            None
-        };
+        let status = if rest.contains(&"Not Cultivated Vaal Unique") { Some(false) }
+        else if rest.contains(&"Cultivated Vaal Unique") || rest.iter().any(|r| r.starts_with("{ Vaal Unique Modifier")) { Some(true) }
+        else { None };
         if let Some(cultivated) = status {
             mods.push(PriceMod::new(
-                if cultivated {
-                    "misc_filters.mutated:true"
-                } else {
-                    "misc_filters.mutated:false"
-                },
-                if cultivated {
-                    "Cultivated Vaal Unique"
-                } else {
-                    "Not Cultivated Vaal Unique"
-                },
-                None,
-                false,
-                None,
+                if cultivated { "misc_filters.mutated:true" } else { "misc_filters.mutated:false" },
+                if cultivated { "Cultivated Vaal Unique" } else { "Not Cultivated Vaal Unique" },
+                None, false, None,
             ));
         }
     }
@@ -476,7 +461,9 @@ fn parse(text: &str) -> Option<Item> {
         normal: rarity == "Normal",
         corrupted,
         unidentified,
+        explicitly_untradeable,
         mods,
+        blocked_mods,
     })
 }
 
@@ -504,7 +491,101 @@ fn market_type(item: &Item) -> &str {
 }
 
 fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
+    read_mods_with_item(lines, None, None, false).0
+}
+#[derive(Clone,Copy)]
+enum LocalScope { Weapon, Armour, Shield, Sceptre, Belt, Critical }
+impl LocalScope {
+    fn applies(self,category:&str) -> Option<bool> {
+        let armour=matches!(category,"armour.chest"|"armour.boots"|"armour.gloves"|"armour.helmet"|"armour.shield"|"armour.buckler"|"armour.focus");
+        Some(match self {
+            Self::Weapon => category.starts_with("weapon."),
+            Self::Belt => category=="accessory.belt",
+            Self::Sceptre => category=="weapon.sceptre",
+            Self::Critical if matches!(category,"weapon.sceptre"|"weapon.wand"|"weapon.staff"|"weapon.rod")=>return None,
+            Self::Critical=>category.starts_with("weapon."),
+            Self::Armour => armour,
+            Self::Shield if matches!(category,"armour.shield"|"armour.buckler") => true,
+            Self::Shield if armour => return None, // armour without intrinsic Block
+            Self::Shield => false,
+        })
+    }
+}
+
+// Exact verified rules confirmed against the trade stat crosswalk. Resolve
+// only against a supplied catalog; never rewrite a namespace or assume a collision has
+// the same class rule. Unreviewed conflicts are intentionally unavailable.
+fn stat_id(kind:&str,key:&str,category:Option<&str>) -> Result<Option<&'static str>,BlockReason> {
+    let lookup=|caption:&str| CATALOG.ids.get(&trade_key(&format!("{kind}|{caption}")));
+    let lookup_result=lookup(key);
+    let same_label_collision=lookup_result.is_some_and(Option::is_none);
+    let exact=lookup_result.and_then(|x|x.as_deref());
+    let ordinary=|| if same_label_collision {Err(BlockReason::Ambiguous)} else {Ok(exact)};
+    if unqualified_scope(key)!=key {return ordinary();}
+    let candidates=CATALOG.scope_ids.get(&trade_key(&format!("{kind}|{key}")));
+    let Some(candidates)=candidates.filter(|ids|ids.len()>1) else {return ordinary();};
+    let scope_rule = [
+        (LocalScope::Critical,"stat_2375316951","stat_587431675"),
+        (LocalScope::Sceptre,"stat_3984865854","stat_1416406066"),
+        (LocalScope::Belt,"stat_2582079000","stat_1416292992"),
+        (LocalScope::Weapon,"stat_210067635","stat_681332047"),
+        (LocalScope::Weapon,"stat_691932474","stat_803737631"),
+        // Exact trade IDs of the game stats base_all_attributes (weapon)
+        // and additional_all_attributes (non-weapon). Same visible text.
+        (LocalScope::Weapon,"stat_2897413282","stat_1379411836"),
+        (LocalScope::Armour,"stat_3484657501","stat_809229260"),
+        (LocalScope::Armour,"stat_53045048","stat_2144192055"),
+        (LocalScope::Armour,"stat_4052037485","stat_3489782002"),
+        (LocalScope::Armour,"stat_1062208444","stat_2866361420"),
+        (LocalScope::Armour,"stat_124859000","stat_2106365538"),
+        (LocalScope::Shield,"stat_2481353198","stat_4147897060"),
+    ].into_iter().find(|(_,a,b)| {
+        candidates.iter().any(|x|x.split_once('.').is_some_and(|(_,h)|h==*a))
+            && candidates.iter().any(|x|x.split_once('.').is_some_and(|(_,h)|h==*b))
+    });
+    let Some((scope,local,global))=scope_rule else {
+        return Err(if same_label_collision {BlockReason::Ambiguous} else {BlockReason::UnverifiedScope});
+    };
+    let is_local=scope.applies(category.ok_or(BlockReason::UnknownClass)?)
+        .ok_or(BlockReason::UnverifiedScope)?;
+    let (wanted,other)=if is_local {(local,global)}else{(global,local)};
+    // Reject a third candidate even for an otherwise-known phrase.
+    if candidates.iter().any(|id| !id.split_once('.').is_some_and(|(k,h)|k==kind && (h==wanted||h==other))) {
+        return Err(BlockReason::Ambiguous);
+    }
+    let matching=candidates.iter().find(|id|id.split_once('.').is_some_and(|(_,hash)|hash==wanted));
+    matching.map(|id|Some(id.as_str())).ok_or(BlockReason::UnverifiedScope)
+}
+
+const MAY_AFFECT_ATTRIBUTES: u8 = 1;
+const MAY_AFFECT_RESISTS: u8 = 2;
+const MAY_AFFECT_LIFE: u8 = 4;
+const MAY_AFFECT_MANA: u8 = 8;
+const MAY_AFFECT_ES: u8 = 16;
+
+fn aggregate_component(key: &str) -> u8 {
+    match key {
+        "# to all attributes" | "# to strength" | "# to dexterity" | "# to intelligence"
+        | "# to strength and dexterity" | "# to strength and intelligence" | "# to dexterity and intelligence" => MAY_AFFECT_ATTRIBUTES,
+        "#% to all resistances" | "#% to all elemental resistances"
+        | "#% to fire resistance" | "#% to cold resistance" | "#% to lightning resistance" | "#% to chaos resistance"
+        | "#% to fire and cold resistances" | "#% to fire and lightning resistances" | "#% to cold and lightning resistances"
+        | "#% to fire and chaos resistances" | "#% to cold and chaos resistances" | "#% to lightning and chaos resistances" => MAY_AFFECT_RESISTS,
+        "# to maximum life" => MAY_AFFECT_LIFE,
+        "# to maximum mana" => MAY_AFFECT_MANA,
+        "# to maximum energy shield" => MAY_AFFECT_ES,
+        _ => 0,
+    }
+}
+
+fn read_mods_with_item<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    identity: Option<(&str, &str)>,
+    category: Option<&str>,
+    suppress_partial_unique_pseudos: bool,
+) -> (Vec<PriceMod>, Vec<BlockedMod>) {
     let mut out = Vec::new();
+    let mut blocked = Vec::new();
     let (mut phys, mut aps, mut chaos) = (0.0, 0.0, 0.0);
     let mut res = [0.0_f64; 4];
     let mut attr = [0.0_f64; 3];
@@ -514,22 +595,26 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
     let mut aggregate_elemental = None;
     let mut elemental_by_type = [0.0; 3];
     let mut side = None;
-    for raw in lines {
+    let mut source_group = None;
+    let mut unknown_header = false;
+    let mut incomplete = 0_u8;
+    let mut aggregate_ids = HashMap::<String, u8>::new();
+    let joined=catalog_shape::join(lines);
+    for raw in &joined {
         let raw = raw.trim();
         if raw.starts_with("----") {
             in_requires = false;
             advanced_tier = None;
             side = None;
+            source_group = None;
+            unknown_header = false;
             continue;
         }
         if raw.starts_with('{') {
-            side = if raw.contains("Prefix Modifier") {
-                Some("P")
-            } else if raw.contains("Suffix Modifier") {
-                Some("S")
-            } else {
-                None
-            };
+            source_group = clipboard_modifier_group(raw);
+            unknown_header = source_group.is_none();
+            side = if raw.contains("Prefix Modifier") {Some("P")}
+                else if raw.contains("Suffix Modifier") {Some("S")} else {None};
             advanced_tier = raw
                 .split_once("Tier:")
                 .and_then(|(_, s)| numbers(s).next())
@@ -539,28 +624,52 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
         if raw.is_empty() || raw.len() > 1200 {
             continue;
         }
-        if let Some((prop, val)) = split_header(raw) {
+        let tag = TAG
+            .captures(raw)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_lowercase());
+        let uncertain_source = unknown_header && tag.is_none();
+        let inferred_skill=tag.is_none() && source_group.is_none() && !unknown_header
+            && (raw.starts_with("Grants Skill:") || raw.starts_with("Дарует умение:"));
+        let kind = match tag.as_deref().or(source_group).unwrap_or(if inferred_skill {"skill"} else {"explicit"}) {
+            "собственное" => "implicit",
+            "зачарование" => "enchant",
+            "руна" => "rune",
+            "расколотый" => "fractured",
+            "осквернённое" => "desecrated",
+            "создано" => "crafted",
+            x => x,
+        };
+        let uncertain_source=uncertain_source || source_group.is_some_and(|hint|matches!(hint,"implicit"|"rune"|"fractured"|"desecrated"|"enchant"|"crafted")&&hint!=kind);
+        // A colon does not always mark a property. Keep known full affixes
+        // such as Snakepit's slot-specific lines on the modifier path, but
+        // don't reinterpret arbitrary unfamiliar headings or properties.
+        let split = split_header(raw).filter(|_| {
+            let cut = TAG.replace(raw, "");
+            let advanced = ROLL_RANGE.replace_all(&cut, "$1");
+            let visible = RANGE.replace_all(&advanced, "$1");
+            let mask = normalize(&NUMBER.replace_all(&visible, "#"));
+            if CATALOG.ids.contains_key(&trade_key(&format!("{kind}|{mask}"))) ||
+                CATALOG.ids.contains_key(&trade_key(&format!("{kind}|{}",normalize(&visible)))) {
+                return false;
+            }
+            !identity.is_some_and(|(name, base)| {
+                let cut = TAG.replace(raw, "");
+                let advanced = ROLL_RANGE.replace_all(&cut, "$1");
+                let visible = RANGE.replace_all(&advanced, "$1");
+                let caption = normalize(&NUMBER.replace_all(&visible, "#"));
+                unique_stats::exact(name, base, kind, &caption, &visible).is_some()
+            })
+        });
+        if let Some((prop, val)) = split {
             if matches!(prop, "Requirements" | "Requires") && val.is_empty() {
                 in_requires = true;
                 continue;
             }
-            if prop == "Sockets"
-                && !val.is_empty()
-                && val.split_whitespace().all(|slot| slot == "S")
-            {
+            if prop == "Sockets" && !val.is_empty() && val.split_whitespace().all(|slot|slot == "S") {
                 let n = val.split_whitespace().count();
-                if (1..=6).contains(&n)
-                    && !out
-                        .iter()
-                        .any(|m: &PriceMod| m.id == "equipment_filters.rune_sockets")
-                {
-                    out.push(PriceMod::new(
-                        "equipment_filters.rune_sockets",
-                        "Rune sockets",
-                        Some(n as f64),
-                        n >= 3,
-                        Some(raw),
-                    ));
+                if (1..=6).contains(&n) && !out.iter().any(|m:&PriceMod|m.id=="equipment_filters.rune_sockets") {
+                    out.push(PriceMod::new("equipment_filters.rune_sockets", "Rune sockets", Some(n as f64), n>=3, Some(raw)));
                 }
                 continue;
             }
@@ -600,6 +709,17 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
                 "Critical Hit Chance" | "Шанс критического удара" => {
                     ("equipment_filters.crit", "Critical hit chance")
                 }
+                "Runic Ward" => ("equipment_filters.ward","Runic ward"),
+                "Total Augment Sockets" => ("equipment_filters.total_augment_sockets","Total augment sockets"),
+                "Augmentable Sockets" => ("equipment_filters.rune_sockets","Augmentable sockets"),
+                "Pack Size" | "Waystone Packsize" => ("map_filters.map_packsize","Pack size"),
+                "Monster Effectiveness" => ("map_filters.map_magic_monsters","Monster effectiveness"),
+                "Monster Rarity" => ("map_filters.map_rare_monsters","Monster rarity"),
+                "Revives" | "Waystone Revives" => ("map_filters.map_revives","Revives"),
+                "Waystone Drop Chance" => ("map_filters.map_bonus","Waystone drop chance"),
+                "Waystone IIR" => ("map_filters.map_iir","Waystone item rarity"),
+                "Sacred Water" => ("misc_filters.sanctum_gold","Sacred water"),
+                "Unidentified Tier" => ("misc_filters.unidentified_tier","Unidentified tier"),
                 "Spirit" | "Дух" => ("equipment_filters.spirit", "Spirit"),
                 "Physical Damage" | "Физический урон" if nums.len() == 2 => {
                     phys = (nums[0] + nums[1]) / 2.0;
@@ -640,27 +760,60 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
             ));
             continue;
         }
-        let kind = TAG
-            .captures(raw)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().to_lowercase());
-        let kind = match kind.as_deref().unwrap_or("explicit") {
-            "собственное" => "implicit",
-            "зачарование" => "enchant",
-            "руна" => "rune",
-            "расколотый" => "fractured",
-            "осквернённое" => "desecrated",
-            "создано" => "crafted",
-            x => x,
-        };
         let cut = TAG.replace(raw, "");
         let advanced = ROLL_RANGE.replace_all(&cut, "$1");
         let clean = RANGE.replace_all(&advanced, "$1");
-        let key = normalize(&NUMBER.replace_all(&clean, "#"));
-        let Some(Some(id)) = CATALOG.ids.get(&format!("{kind}|{key}")) else {
-            continue;
+        let normalized = normalize(&NUMBER.replace_all(&clean, "#"));
+        let (key, negate) = match normalized.as_str() {
+            "#% reduced rarity of items found" => ("#% increased rarity of items found", true),
+            "#% reduced attack speed" => ("#% increased attack speed", true),
+            "#% reduced attack speed (local)" => ("#% increased attack speed (local)", true),
+            "parried lasts for an additional # seconds" => ("parried lasts for an additional # second", false),
+            key => (key,false),
         };
-        let nums: Vec<_> = numbers(&clean).collect();
+        let affects = if suppress_partial_unique_pseudos {aggregate_component(key)} else {0};
+        if uncertain_source {
+            incomplete |= affects;
+            blocked.push(BlockedMod{actual:raw.into(),reason:BlockReason::UnknownSource});
+            continue;
+        }
+        // For this exact unique, base_spirit_from_equipment is documented in
+        // the item data and keyed by this exact ID in the static trade metadata.
+        // For unknowns and every other item, leave ambiguous IDs unresolved.
+        const EQUIPMENT_SPIRIT: &str = "explicit.stat_3981240776";
+        let ventor_spirit = (identity==Some(("Ventor's Gamble","Gold Ring")) && kind=="explicit" && key=="# to spirit"
+            && CATALOG.captions.get(EQUIPMENT_SPIRIT).is_some_and(|s| *s==trade_key(&format!("{kind}|{key}"))))
+            .then_some(EQUIPMENT_SPIRIT);
+        let verified = identity.and_then(|(name, base)| {
+            unique_stats::exact(name, base, kind, key, &clean)
+                .or_else(|| (key != normalized).then(|| unique_stats::exact(name, base, kind, &normalized, &clean)).flatten())
+        });
+        let resolution = verified.map_or_else(|| {
+            if let Some((id,rolls))=catalog_shape::literal(kind,key,&clean)? {
+                return Ok((Some(id),Some(rolls)));
+            }
+            if category==Some("jewel") && key=="recover #% of maximum mana on kill" {
+                let jewel_key=format!("{kind}|{key} (jewel)");
+                let jewel=CATALOG.ids.get(&trade_key(&jewel_key)).and_then(|v|v.as_deref());
+                if jewel.is_some_and(|id|id.ends_with(".stat_1604736568")) {return Ok((jewel,None));}
+                return Err(BlockReason::UnverifiedScope);
+            }
+            ventor_spirit.map_or_else(||stat_id(kind,key,category),|id|Ok(Some(id))).map(|id| (id, None))
+        }, |proof| proof.map(|m| (Some(m.id), m.rolls)));
+        let (id, proved_rolls) = match resolution {
+            Ok((Some(id), rolls))=>(id, rolls),
+            Ok((None, _))=>{
+                incomplete |= affects;
+                continue;
+            },
+            Err(reason)=>{
+                incomplete |= affects;
+                blocked.push(BlockedMod{actual:raw.into(),reason});
+                continue;
+            }
+        };
+        let nums: Vec<_> = proved_rolls.unwrap_or_else(|| numbers(&clean).collect())
+            .into_iter().map(|n|if negate {-n}else{n}).collect();
         let roll = match nums.as_slice() {
             [n] => Some(*n),
             [a, b] if key.contains("# to #") || key.contains("от # до #") => {
@@ -668,10 +821,17 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
             }
             _ => None,
         };
+        if affects != 0 {
+            if roll.is_none() || aggregate_ids.insert(id.into(), affects).is_some() {
+                // Avoid showing or sending a misleading partial pseudo when a
+                // source is unclear or the same provider predicate is repeated.
+                incomplete |= affects;
+            }
+        }
         // A recognized stat contributes to a pseudo only if its exact normalized
         // phrase is one of the fixed components, never via a substring guess.
         if let Some(v) = roll {
-            let resist = match key.as_str() {
+            let resist = match key {
                 "#% to all resistances" => [1., 1., 1., 1.],
                 "#% to all elemental resistances" => [1., 1., 1., 0.],
                 "#% to fire resistance" => [1., 0., 0., 0.],
@@ -689,7 +849,7 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
             for (subtotal, w) in res.iter_mut().zip(resist) {
                 *subtotal += v * w;
             }
-            let attributes = match key.as_str() {
+            let attributes = match key {
                 "# to all attributes" => [1., 1., 1.],
                 "# to strength" => [1., 0., 0.],
                 "# to dexterity" => [0., 1., 0.],
@@ -702,18 +862,16 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
             for (subtotal, w) in attr.iter_mut().zip(attributes) {
                 *subtotal += v * w;
             }
-            match key.as_str() {
+            match key {
                 "# to maximum life" => life += v,
                 "# to maximum mana" => mana += v,
                 "# to maximum energy shield" => es += v,
                 _ => (),
             }
         }
-        let template = CATALOG
-            .captions
-            .get(id)
-            .map(String::as_str)
-            .unwrap_or("Item modifier");
+        // Render the line actually copied. No game descriptions stored in the index.
+        let caption_source = NUMBER.replace_all(&clean,"#");
+        let template=caption_source.as_ref();
         let cap = CAPTION_RANGE.replace_all(template, "");
         let cap = CAPTION_HEAD.replace(&cap, "");
         let cap = cap.trim();
@@ -722,6 +880,7 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
             .next()
             .map(|ch| ch.to_uppercase().collect::<String>() + chars.as_str())
             .unwrap_or_else(|| template.into());
+        let cap=cap.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut choice = PriceMod::new(id, &cap, roll, false, Some(raw));
         choice.tier = advanced_tier;
         choice.affix = side.map(str::to_owned);
@@ -738,7 +897,8 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
                             .filter(|n| n.is_finite())
                     };
                     let (min, max) = (parsed(2)?, parsed(3)?);
-                    (min <= max).then_some((min, max))
+                    let range = if negate {(-max,-min)}else{(min,max)};
+                    (min <= max).then_some(range)
                 })
                 .collect();
             if !groups.is_empty() && groups.len() == nums.len() && groups.len() <= 2 {
@@ -765,10 +925,17 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
             out.insert(0, PriceMod::new(id, caption, Some(sum), id == FLAT, None))
         }
     }
+    // A known direct component was not proved. Do not show the remaining
+    // subtotal as if it represented the complete selected item's attributes.
+    if incomplete & MAY_AFFECT_RESISTS != 0 { res = [0.; 4]; }
+    if incomplete & MAY_AFFECT_ATTRIBUTES != 0 { attr = [0.; 3]; }
+    if incomplete & (MAY_AFFECT_ATTRIBUTES | MAY_AFFECT_LIFE) != 0 { life = 0.; }
+    if incomplete & (MAY_AFFECT_ATTRIBUTES | MAY_AFFECT_MANA) != 0 { mana = 0.; }
+    if incomplete & MAY_AFFECT_ES != 0 { es = 0.; }
     for (id, label, v, enabled) in [
         (
             TOTAL,
-            "Total elemental resistance",
+            "Total elemental resistance (sum)",
             res[..3].iter().sum::<f64>(),
             true,
         ),
@@ -796,12 +963,7 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
             res[2],
             false,
         ),
-        (
-            "pseudo.pseudo_total_attributes",
-            "Total to Attributes",
-            attr.iter().sum::<f64>(),
-            false,
-        ),
+        ("pseudo.pseudo_total_attributes", "Total to Attributes", attr.iter().sum::<f64>(), false),
         (
             "pseudo.pseudo_total_strength",
             "Total strength",
@@ -894,12 +1056,17 @@ fn read_mods<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<PriceMod> {
     // There is no verified aggregate rule here. Keep the clipboard text
     // for display in the desktop; don't send an arbitrary occurrence.
     let mut seen = HashSet::new();
-    let repeated: HashSet<_> = out
-        .iter()
-        .filter_map(|m| (!seen.insert(m.id.clone())).then_some(m.id.clone()))
-        .collect();
-    out.retain(|m| !repeated.contains(&m.id));
-    out
+    let repeated: HashSet<_> = out.iter().filter_map(|m| {
+        (!seen.insert(m.id.clone())).then_some(m.id.clone())
+    }).collect();
+    out.retain(|m| {
+        if !repeated.contains(&m.id) { return true; }
+        if let Some(actual)=&m.actual {
+            blocked.push(BlockedMod{actual:actual.clone(),reason:BlockReason::Duplicate});
+        }
+        false
+    });
+    (out,blocked)
 }
 
 fn num(x: f64) -> Value {
@@ -1010,6 +1177,22 @@ impl ListingOptions {
     }
 }
 
+/// User-initiated official browser fallback, without app-selected stats.
+/// Preserve the full copied name and base even when our snapshot does not
+/// recognize the pair; never silently widen to all versions of the same name.
+pub fn unique_identity_query(name: &str, base: &str, options: ListingOptions) -> Result<Value, String> {
+    let safe = |s: &str| !s.is_empty() && s.len() <= 160 && s.trim() == s
+        && !s.chars().any(char::is_control);
+    if !safe(name) || !safe(base) || name.eq_ignore_ascii_case(base) {
+        return Err("A complete unique name and base are needed.".into());
+    }
+    let canonical = known_type(base).filter(|&t| unique_pair_in_index(name, t)).unwrap_or(base);
+    let mut q = json!({"query":{"name":name, "type":canonical,
+        "stats":[{"type":"and","filters":[]}]}, "sort":{"price":"asc"}});
+    options.write_trade(&mut q);
+    Ok(q)
+}
+
 fn build(item: &Item, selected: &[Choice], exact_base: bool, in_person: bool) -> Value {
     let mut q = json!({"status":{"option":if in_person {"available"} else {"securable"}}});
     if item.unique
@@ -1019,7 +1202,7 @@ fn build(item: &Item, selected: &[Choice], exact_base: bool, in_person: bool) ->
         // Distinguish the base and ascended variants of the same unique. A cached reward can
         // have the unique name but no trustworthy base. Never substitute the name for a type.
         let t = market_type(item);
-        if CATALOG.named_bases.contains(&format!("{n}\u{1f}{t}")) {
+        if unique_pair_in_index(n,t) {
             q["type"] = json!(t);
         }
     } else if exact_base || item.category.is_none() || !item.rare {
@@ -1128,32 +1311,43 @@ fn build(item: &Item, selected: &[Choice], exact_base: bool, in_person: bool) ->
     q["stats"] = json!(groups);
     json!({"query":q,"sort":{"price":"asc"}})
 }
+fn prune_filters(query:&mut Value){
+    if let Some(filters)=query.get_mut("filters").and_then(Value::as_object_mut) {
+        filters.retain(|_,group|group["filters"].as_object().is_some_and(|o|!o.is_empty()));
+        if filters.is_empty(){query.as_object_mut().unwrap().remove("filters");}
+    }
+}
 fn link(league: &str, envelope: &Value) -> Result<String, String> {
     let query = envelope
         .get("query")
         .filter(|v| v.is_object())
         .ok_or("missing query")?;
-    // Synthetic fixture IDs are never handed off as if they were GGG filters.
-    if query["stats"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|group| group["filters"].as_array())
-        .flatten()
-        .filter_map(|row| row["id"].as_str())
-        .any(|id| id.contains(".demo_"))
-    {
-        return Err("Sample criteria cannot be sent to official trade.".into());
+    // Native global Trade keeps Affinity and other enumerated stat IDs whole.
+    // A split "value.option" opens an Unavailable Stat in the browser.
+    for group in query["stats"].as_array().into_iter().flatten(){
+        for stat in group["filters"].as_array().into_iter().flatten(){
+            if let Some(id)=stat.get("id").and_then(Value::as_str)
+                && (stat["value"].get("option").is_some() || (id.contains('|') && !CATALOG.captions.contains_key(id))) {
+                return Err("Unverified Trade stat variant. Clear that line and select a verified modifier.".into());
+            }
+        }
     }
-    if league.is_empty() || league.len() > 150 {
+    let mut wire=query.clone();
+    prune_filters(&mut wire);
+    let query=&wire;
+    if league.is_empty() || league.len() > 150 || league.trim()!=league || league.chars().any(char::is_control) {
         return Err("invalid league".into());
+    }
+    if serde_json::to_string(query).map_err(|e| e.to_string())?.contains(".demo_") {
+        return Err("Synthetic filters are not valid trade URL inputs.".into());
     }
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
     gz.write_all(&serde_json::to_vec(query).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let token = URL_SAFE.encode(gz.finish().map_err(|e| e.to_string())?);
+    if token.len()>7400 {return Err("Search link too long. Remove some filters.".into());}
     Ok(format!(
-        "https://www.pathofexile.com/trade2/search/poe2/{}/{token}",
+        "https://pathofexile2.com/trade/search/poe2/{}/{token}",
         utf8_percent_encode(league, PATH_SEGMENT)
     ))
 }
@@ -1193,13 +1387,19 @@ fn execute(request: Request) -> Result<Value, String> {
             in_person,
             options,
         } => {
+            if item.explicitly_untradeable {return Err("This item is marked untradeable.".into());}
+            for c in &selected {
+                if c.min.zip(c.max).is_some_and(|(a,b)|a>b) || c.min.into_iter().chain(c.max).any(|x|!x.is_finite()||x.abs()>1e9) {
+                    return Err(format!("Invalid range for {}",c.id));
+                }
+            }
             let mut envelope = build(&item, &selected, exact_base, in_person);
             if let Some(options) = options {
                 options.write_trade(&mut envelope);
                 if (exact_base || item.unique)
                     && envelope["query"]["type"].is_string()
                     && let Some(filters) =
-                        envelope["query"]["filters"]["type_filters"]["filters"].as_object_mut()
+                        envelope.pointer_mut("/query/filters/type_filters/filters").and_then(Value::as_object_mut)
                 {
                     filters.remove("category");
                 }
@@ -1212,6 +1412,7 @@ fn execute(request: Request) -> Result<Value, String> {
                         json!("normal");
                 }
             }
+            prune_filters(&mut envelope["query"]);
             envelope
         }
         Request::Link { league, envelope } => json!(link(&league, &envelope)?),
@@ -1255,6 +1456,28 @@ pub unsafe extern "C" fn animori_free(out: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_trade_uses_the_official_query_path_and_preserves_ventor_bounds() {
+        let query = json!({
+            "name": "Ventor's Gamble",
+            "type": "Gold Ring",
+            "status": {"option": "securable"},
+            "stats": [{"type": "and", "filters": [{
+                "id": "explicit.stat_3372524247", "value": {"min": 10, "max": 40}
+            }]}]
+        });
+        let envelope = json!({"query": query, "sort": {"price": "asc"}});
+        let url = link("Conquerors of Wraeclast", &envelope).unwrap();
+        let encoded = url.strip_prefix(
+            "https://pathofexile2.com/trade/search/poe2/Conquerors%20of%20Wraeclast/"
+        ).unwrap();
+        let bytes = URL_SAFE.decode(encoded).unwrap();
+        let actual: Value = serde_json::from_reader(GzDecoder::new(&bytes[..])).unwrap();
+        assert_eq!(actual, query);
+    }
+
+
     fn item(body: &str) -> Item {
         parse(&format!(
             "Item Class: Rings\r\nRarity: Rare\r\nThunder Loop\r\nGold Ring\r\n--------\r\n{body}"
@@ -1272,7 +1495,7 @@ mod tests {
         assert_eq!(get("pseudo.pseudo_total_life").roll, Some(160.0));
         assert_eq!(get("req_filters.lvl").roll, Some(60.0));
         assert_eq!(get("type_filters.ilvl").roll, Some(84.0));
-        let life = get("explicit.demo_life");
+        let life = get("explicit.stat_3299347043");
         assert_eq!(
             (life.tier, life.lower, life.upper),
             (Some(1), Some(90.0), Some(110.0))
@@ -1353,7 +1576,7 @@ mod tests {
         assert!(
             i.mods
                 .iter()
-                .any(|m| m.id == "explicit.demo_life" && m.roll == Some(100.))
+                .any(|m| m.id == "explicit.stat_3299347043" && m.roll == Some(100.))
         );
         let env = build(
             &i,
@@ -1390,6 +1613,188 @@ mod tests {
         let decoded: Value = serde_json::from_reader(GzDecoder::new(data.as_slice())).unwrap();
         assert_eq!(decoded, env["query"]);
     }
+    const GREENTUSK:&str=r#"Item Class: One Hand Swords
+Rarity: Unique
+Greentusk
+Sanctuary Sword
+--------
+Physical Damage: 18-39
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.67
+--------
+Item Level: 80
+--------
+{ Implicit Modifier }
+Parried lasts for an additional +1 second
+--------
+{ Unique Modifier }
+Adds 10 to 20 Physical Damage
+{ Unique Modifier }
+15(10-15)% increased Attack Speed
+{ Unique Modifier }
++12 to Dexterity
+{ Unique Modifier }
+Engage applies Parried on Hit while in Off-hand
+Hits do not remove the Parried Debuff while in your Main Hand
+All Hits count as Consuming the Parried Debuff while in your Main Hand"#;
+
+    #[test]
+    fn weapon_speed_and_generic_speed_have_separate_trade_ids() {
+        let cases = [
+            ("One Hand Swords","Engraved Sword",Some("explicit.stat_210067635")),
+            ("Two Hand Swords","Slender Sword",Some("explicit.stat_210067635")),
+            ("Gloves","Iron Gauntlets",Some("explicit.stat_681332047")),
+            ("Rings","Gold Ring",Some("explicit.stat_681332047")),
+            ("Unrecognized class","Unknown base",None),
+        ];
+        for (kind,base,want) in cases {
+            let item=parse(&format!("Item Class: {kind}\nRarity: Rare\nDemo\n{base}\n--------\n15% increased Attack Speed")).unwrap();
+            let actual=item.mods.iter().find(|m|m.actual.as_deref()==Some("15% increased Attack Speed"));
+            assert_eq!(actual.map(|m|m.id.as_str()),want,"{kind}");
+            if let Some(selected)=actual {
+                assert_eq!(selected.roll,Some(15.));
+            }
+        }
+        let unknown = read_mods(["15% increased Attack Speed"]);
+        assert!(!unknown.iter().any(|m|m.id.contains("681332047")||m.id.contains("210067635")));
+        let sword=parse("Item Class: One Hand Swords\nRarity: Rare\nTest Sword\nSanctuary Sword\n--------\n12% increased Attack Speed (implicit)\n15% reduced Attack Speed").unwrap();
+        let found=|id:&str|sword.mods.iter().find(|m|m.id==id).and_then(|m|m.roll);
+        assert_eq!(found("implicit.stat_681332047"),Some(12.));
+        assert_eq!(found("explicit.stat_210067635"),Some(-15.));
+    }
+
+    #[test]
+    fn greentusk_parried_keeps_implicit_namespace_with_singular_and_plural() {
+        for (word,value) in [("+1 second",1.),("+2 seconds",2.)] {
+            let text=GREENTUSK.replace("+1 second",word);
+            let item=parse(&text).unwrap();
+            let parried=item.mods.iter().find(|m|m.id=="implicit.stat_2427429583").unwrap();
+            let speed=item.mods.iter().find(|m|m.id=="explicit.stat_210067635").unwrap();
+            assert_eq!((parried.roll,speed.roll),(Some(value),Some(15.)));
+            assert!(!item.mods.iter().any(|m|m.id=="explicit.stat_2427429583"||m.id=="explicit.stat_681332047"));
+            let outbound=build(&item,&[Choice{id:parried.id.clone(),min:parried.roll,max:None},Choice{id:speed.id.clone(),min:speed.roll,max:None}],true,false);
+            assert_eq!(outbound["query"]["stats"][0]["filters"][0]["id"], "implicit.stat_2427429583");
+            assert_eq!(outbound["query"]["stats"][0]["filters"][1]["id"], "explicit.stat_210067635");
+            assert_eq!(outbound["query"]["stats"][0]["filters"][0]["value"]["min"].as_f64(),Some(value));
+            assert_eq!(outbound["query"]["stats"][0]["filters"][1]["value"]["min"],15);
+        }
+        // Identical text outside the implicit group does not create a bogus
+        // explicit Parried ID, even on the same item.
+        let wrong=GREENTUSK.replace("{ Implicit Modifier }","{ Unique Modifier }");
+        assert!(!parse(&wrong).unwrap().mods.iter().any(|m|m.id.ends_with(".stat_2427429583")));
+    }
+
+    const VENTOR:&str=r#"Item Class: Rings
+Rarity: Unique
+Ventor's Gamble
+Gold Ring
+--------
+Item Level: 79
+--------
+{ Implicit Modifier }
+7(6-15)% increased Rarity of Items found
+--------
+{ Unique Modifier }
++41(0-80) to maximum Life
+{ Unique Modifier }
++5(0-20) to Spirit
+{ Unique Modifier }
+18(-25-25)% increased Rarity of Items found
+{ Unique Modifier }
++31(-40-+40)% to Fire Resistance
+{ Unique Modifier }
++38(-40-+40)% to Cold Resistance
+{ Unique Modifier }
++17(-40-+40)% to Lightning Resistance"#;
+
+    #[test]
+    fn normal_scope_map_fails_closed_and_only_uses_verified_source_ids() {
+        let accepted=[
+            ("# to accuracy rating",Some("weapon.onesword"),"explicit.stat_691932474"),
+            ("# to accuracy rating",Some("accessory.ring"),"explicit.stat_803737631"),
+            ("# to armour",Some("armour.chest"),"explicit.stat_3484657501"),
+            ("# to armour",Some("accessory.ring"),"explicit.stat_809229260"),
+            ("#% increased armour",Some("armour.boots"),"explicit.stat_1062208444"),
+            ("#% increased evasion rating",Some("armour.gloves"),"explicit.stat_124859000"),
+            ("#% increased evasion rating",Some("jewel"),"explicit.stat_2106365538"),
+            ("# to evasion rating",Some("armour.helmet"),"explicit.stat_53045048"),
+            ("# to maximum energy shield",Some("armour.focus"),"explicit.stat_4052037485"),
+            ("# to maximum energy shield",Some("accessory.ring"),"explicit.stat_3489782002"),
+            ("#% increased block chance",Some("armour.shield"),"explicit.stat_2481353198"),
+            ("#% increased block chance",Some("jewel"),"explicit.stat_4147897060"),
+            ("#% повышение скорости атаки",Some("weapon.onesword"),"explicit.stat_210067635"),
+        ];
+        for (text,cat,id) in accepted {assert_eq!(stat_id("explicit",text,cat),Ok(Some(id)),"{text} {cat:?}");}
+        assert_eq!(stat_id("explicit","# to armour",None),Err(BlockReason::UnknownClass));
+        assert_eq!(stat_id("explicit","# to spirit",Some("accessory.ring")),Err(BlockReason::Ambiguous));
+        assert_eq!(stat_id("explicit","#% increased block chance",Some("armour.chest")),Err(BlockReason::UnverifiedScope));
+        let unknown=parse("Item Class: Boots\nRarity: Rare\nMystery Boot\nFelt Boots\n--------\n{ Unreviewed Modifier }\n15% increased Movement Speed").unwrap();
+        assert_eq!(unknown.blocked_mods[0].reason,BlockReason::UnknownSource);
+        assert!(!unknown.mods.iter().any(|m|m.id=="explicit.stat_2250533757"));
+    }
+
+    #[test]
+    fn native_all_resistance_is_not_a_pseudo_sum_and_signed_rolls_stay_signed() {
+        let item=parse("Item Class: Rings\nRarity: Rare\nDemo Ring\nGold Ring\n--------\n-12% to Fire Resistance\n+25% to Cold Resistance\n-5% to Lightning Resistance\n+9% to Chaos Resistance\n+10% to all Elemental Resistances").unwrap();
+        let slots=[
+            ("explicit.stat_3372524247",-12.),("explicit.stat_4220027924",25.),
+            ("explicit.stat_1671376347",-5.),("explicit.stat_2923486259",9.),
+            ("explicit.stat_2901986750",10.),(TOTAL,38.),
+            ("pseudo.pseudo_total_cold_resistance",35.),("pseudo.pseudo_total_fire_resistance",-2.),
+            ("pseudo.pseudo_total_lightning_resistance",5.),("pseudo.pseudo_total_chaos_resistance",9.),
+        ];
+        for (id,v) in slots {assert_eq!(item.mods.iter().find(|m|m.id==id).unwrap().roll,Some(v),"{id}");}
+        let predicates=[
+            Choice{id:"explicit.stat_2901986750".into(),min:Some(10.),max:None},
+            Choice{id:TOTAL.into(),min:Some(38.),max:None},
+            Choice{id:"explicit.stat_3372524247".into(),min:Some(-12.),max:Some(-2.)},
+        ];
+        let q=build(&item,&predicates,false,false);
+        assert_eq!(q["query"]["stats"],json!([{"type":"and","filters":[
+            {"id":"explicit.stat_2901986750","value":{"min":10}},
+            {"id":"pseudo.pseudo_total_elemental_resistance","value":{"min":38}},
+            {"id":"explicit.stat_3372524247","value":{"min":-12,"max":-2}},
+        ]}]));
+        let ventor=parse(VENTOR).unwrap();
+        assert_eq!(ventor.mods.iter().find(|m|m.id==TOTAL).unwrap().roll,Some(86.));
+        assert!(!ventor.mods.iter().any(|m|m.id=="explicit.stat_2901986750"||m.id=="pseudo.pseudo_total_all_elemental_resistances"));
+    }
+
+    #[test]
+    fn ventor_copy_preserves_rarity_sources_and_exact_spirit() {
+        for full in [
+            VENTOR.to_owned(),
+            VENTOR.replace("{ Implicit Modifier }\n", "").replace("7(6-15)% increased Rarity of Items found", "7(6-15)% increased Rarity of Items found (implicit)"),
+            VENTOR.replace("7(6-15)%","7%").replace("+5(0-20)","+5").replace("18(-25-25)%","18%"),
+        ] {
+            let item=parse(&full).unwrap();
+            let ids=[("implicit.stat_3917489142",7.),("explicit.stat_3917489142",18.),("explicit.stat_3981240776",5.),
+                ("explicit.stat_3299347043",41.),(TOTAL,86.)];
+            for (id,v) in ids {
+                let found:Vec<_>=item.mods.iter().filter(|m|m.id==id).collect();
+                assert_eq!(found.len(),1,"{id}");
+                assert_eq!(found[0].roll,Some(v),"{id}");
+            }
+            assert!(!item.mods.iter().any(|m|m.id=="explicit.stat_2704225257"));
+        }
+    }
+
+    #[test]
+    fn reduced_rarity_uses_signed_roll_and_ambiguous_spirit_stays_unmapped() {
+        let signed=VENTOR.replace("18(-25-25)% increased","18(-25-25)% reduced");
+        let m = parse(&signed).unwrap().mods.into_iter().find(|m|m.id=="explicit.stat_3917489142").unwrap();
+        assert_eq!((m.roll,m.lower,m.upper),(Some(-18.),Some(-25.),Some(25.)));
+        let one=VENTOR.replace("Ventor's Gamble","Other Ring");
+        let false_rare=VENTOR.replace("Rarity: Unique","Rarity: Rare");
+        for copy in [one,false_rare,VENTOR.to_owned()+"\n--------\nCultivated Vaal Unique"] {
+            assert!(!parse(&copy).unwrap().mods.iter().any(|m|m.id.contains("3981240776")||m.id.contains("2704225257")));
+        }
+        // Lost source metadata floor: do not guess that the first line has
+        // the base implicit when there is no verified header or tag.
+        let missing=VENTOR.replace("{ Implicit Modifier }\n","");
+        assert!(!parse(&missing).unwrap().mods.iter().any(|m|m.id=="implicit.stat_3917489142"));
+    }
+
     #[test]
     fn weapon_dps() {
         let m = read_mods([
@@ -1432,7 +1837,7 @@ mod tests {
             header.into_iter().chain(["Elemental Damage: 35-53"]),
         ));
         let text = format!(
-            "Item Class: Crossbows\nRarity: Rare\nExample Crossbow\nExtravagant Crossbow\n--------\n{}\n--------\nAdds 35 to 53 Cold Damage",
+            "Item Class: Crossbows\nRarity: Rare\nBehemoth Sever\nExtravagant Crossbow\n--------\n{}\n--------\nAdds 35 to 53 Cold Damage",
             header.join("\n")
         );
         let item = request(json!({"op":"parse","text":text})).unwrap();
@@ -1494,15 +1899,12 @@ mod tests {
                 .iter()
                 .any(|x| x.id == "misc_filters.gem_level" && x.roll == Some(19.))
         );
-        let unique = parse(
-            "Item Class: Shields\nRarity: Unique\nDemo Sentinel\nRunemastered Demo Tower\n--------",
-        )
-        .unwrap();
+        let unique = parse("Item Class: Shields\nRarity: Unique\nSvalinn\nRunemastered Crucible Tower Shield\n--------").unwrap();
         let query = build(&unique, &[], true, false);
-        assert_eq!(query["query"]["name"], "Demo Sentinel");
-        assert_eq!(query["query"]["type"], "Runemastered Demo Tower");
+        assert_eq!(query["query"]["name"], "Svalinn");
+        assert_eq!(query["query"]["type"], "Runemastered Crucible Tower Shield");
         let cached = Item {
-            base: "Demo Sentinel".into(),
+            base: "Svalinn".into(),
             ..unique
         };
         assert!(
@@ -1527,47 +1929,105 @@ mod tests {
         );
     }
     #[test]
+    fn every_embedded_named_base_round_trips_through_the_desktop_query() {
+        assert!(!CATALOG.named_bases.is_empty());
+        for row in &CATALOG.named_bases {
+            let (name, base) = row.split_once('\u{1f}').unwrap();
+            let named = parse(&format!("Rarity: Unique\n{name}\n{base}\n--------")).unwrap();
+            assert!(unique_names_for_base(base).contains(&name), "Missing {name}, {base}");
+            let q = execute(Request::Build { item:named, selected:vec![], exact_base:true,
+                in_person:false, options:Some(ListingOptions::default()) }).unwrap();
+            assert_eq!(q["query"]["name"], name);
+            assert_eq!(q["query"]["type"], base, "Wrong market identity for {name}");
+            let unidentified = parse(&format!("Rarity: Unique\n{base}\n--------\nUnidentified")).unwrap();
+            let base_only = build(&unidentified, &[], true, false);
+            assert!(unidentified.unidentified && base_only["query"].get("name").is_none());
+            assert_eq!(base_only["query"]["type"], base);
+            assert_eq!(base_only["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "unique");
+        }
+    }
+
+    #[test]
+    fn every_indexed_unique_has_a_stat_free_exact_browser_url() {
+        use std::io::Read;
+        let options=ListingOptions { status:ListingStatus::InstantBuyout,
+            currency:ListingCurrency::Divine, age:ListingAge::LastDay, collapse_seller:false };
+        for row in &CATALOG.named_bases {
+            let (name, base) = row.split_once('\u{1f}').unwrap();
+            assert!(unique_pair_in_index(name, base));
+            let payload=unique_identity_query(name,base,options).unwrap();
+            let url=link("Conquerors of Wraeclast",&payload).unwrap();
+            let token=url.rsplit('/').next().unwrap();
+            let wire=URL_SAFE.decode(token).unwrap();
+            let mut json_text=String::new();
+            GzDecoder::new(wire.as_slice()).read_to_string(&mut json_text).unwrap();
+            let query:Value=serde_json::from_str(&json_text).unwrap();
+            assert_eq!(query["name"],name);
+            assert_eq!(query["type"],base,"exact upgrade identity for {name}");
+            assert_eq!(query["stats"],json!([{"type":"and","filters":[]}]));
+            assert_eq!(query["filters"],json!({"trade_filters":{"filters":{
+                "price":{"option":"divine"},"indexed":{"option":"1day"}
+            }}}));
+        }
+        println!("Exact no-stat browser URLs round-tripped for {} catalog identity pairs",CATALOG.named_bases.len());
+    }
+
+    #[test]
+    fn exact_browser_search_does_not_guess_when_the_variant_is_unknown() {
+        let fresh_class="Unverified Tower Shield";
+        assert!(!unique_pair_in_index("Svalinn",fresh_class));
+        let q=unique_identity_query("Svalinn",fresh_class,ListingOptions::default()).unwrap();
+        assert_eq!(q["query"]["type"],fresh_class);
+        assert!(unique_identity_query("Svalinn","Svalinn",ListingOptions::default()).is_err());
+        assert!(unique_identity_query("Svalinn","Other\r\nName",ListingOptions::default()).is_err());
+        let marked=parse("Rarity: Unique\nSvalinn\nCrucible Tower Shield\n--------\nCannot be traded").unwrap();
+        let unrelated=parse("Rarity: Unique\nSvalinn\nCrucible Tower Shield\n--------\nCannot be traded when used in fiction").unwrap();
+        assert!(marked.explicitly_untradeable && !unrelated.explicitly_untradeable);
+    }
+
+    #[test]
+    fn gems_and_unique_tablets_keep_correct_identity_and_level() {
+        for (class, name, base) in [("Tablets", "The Grand Project", "Irradiated Tablet"),
+            ("Precursor Tablets", "Freedom of Faith", "Ritual Tablet")] {
+            let text = format!("Item Class: {class}\nRarity: Unique\n{name}\n{base}\n--------");
+            let q = build(&parse(&text).unwrap(), &[], true, false);
+            assert_eq!(q["query"]["name"], name);
+            assert_eq!(q["query"]["type"], base);
+        }
+        let gem = parse("Item Class: Skill Gems\nRarity: Gem\nEviscerate\n--------\nLevel: 19\nQuality: +20%").unwrap();
+        let q = build(&gem, &[Choice { id:"misc_filters.gem_level".into(), min:Some(19.), max:Some(19.) }], true, false);
+        assert_eq!(q["query"]["type"], "Eviscerate");
+        assert_eq!(q["query"]["filters"]["misc_filters"]["filters"]["gem_level"]["min"], 19);
+        assert!(gem.mods.iter().any(|m| m.id == "misc_filters.gem_level" && m.roll == Some(19.)));
+        assert!(gem.mods.iter().any(|m| m.id == "type_filters.quality" && m.roll == Some(20.)));
+    }
+
+    #[test]
     fn unnamed_diamond_search_is_unique_and_exact_base() {
-        let diamond =
-            parse("Item Class: Jewels\nRarity: Unique\nDiamond\n--------\nUnidentified").unwrap();
+        let diamond = parse("Item Class: Jewels\nRarity: Unique\nDiamond\n--------\nUnidentified").unwrap();
         assert!(diamond.unidentified);
         let names = unique_names_for_base(&diamond.base);
-        assert!(names.contains(&"Demo Splinter") && names.contains(&"Demo Prism"));
-        assert!(!names.contains(&"Demo Other"));
+        assert!(names.contains(&"From Nothing") && names.contains(&"Megalomaniac"));
+        assert!(!names.contains(&"Against the Darkness"));
         let q = build(&diamond, &[], true, false);
         assert_eq!(q["query"]["type"], "Diamond");
-        assert_eq!(
-            q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
-            "unique"
-        );
+        assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "unique");
         assert!(q["query"]["name"].is_null());
-        let named = Item {
-            name: Some("Demo Splinter".into()),
-            ..diamond
-        };
+        let named = Item {name: Some("From Nothing".into()), ..diamond};
         let q = build(&named, &[], true, false);
-        assert_eq!(q["query"]["name"], "Demo Splinter");
+        assert_eq!(q["query"]["name"], "From Nothing");
         assert_eq!(q["query"]["type"], "Diamond");
     }
 
     #[test]
     fn blocked_hit_stat_preserves_max_only() {
         let shield = parse("Item Class: Shields\nRarity: Unique\nSvalinn\nCrucible Tower Shield\n--------\nYou take 2% of damage from Blocked Hits").unwrap();
-        let f = shield.mods.iter().find(|m| m.roll == Some(2.)).unwrap();
-        assert_eq!(f.id, "explicit.demo_blocked");
-        let q = build(
-            &shield,
-            &[Choice {
-                id: f.id.clone(),
-                min: None,
-                max: Some(2.0),
-            }],
-            true,
-            false,
-        );
+        let f = shield.mods.iter().find(|m|m.roll==Some(2.)).unwrap();
+        assert_eq!(f.id, "explicit.stat_2905515354");
+        let q = build(&shield, &[Choice {id:f.id.clone(), min:None, max:Some(2.0)}], true, false);
         let v = &q["query"]["stats"][0]["filters"][0]["value"];
         assert!(v["min"].is_null());
-        assert_eq!(v["max"].as_f64(), Some(2.0));
+        assert_eq!(v["max"].as_f64(),Some(2.0));
     }
 
     #[test]
@@ -1591,15 +2051,174 @@ mod tests {
 pub fn request(input: Value) -> Result<Value, String> {
     execute(serde_json::from_value(input).map_err(|e| e.to_string())?)
 }
-#[cfg(test)]
+
 #[test]
-fn source_fixture_filters_are_never_sent_to_official_trade() {
-    let criteria = json!({"query":{"stats":[{"type":"and","filters":[{"id":"explicit.demo_life","value":{"min":60}}]}]}});
-    assert!(link("Preview", &criteria).is_err());
-    let no_stat = json!({"query":{"name":"Manual Example","stats":[{"type":"and","filters":[]}]}});
-    assert!(
-        link("Preview", &no_stat)
-            .unwrap()
-            .starts_with("https://www.pathofexile.com/trade2/search/poe2/")
-    );
+fn sable_evaluate_mods_and_query_use_official_filter_ids() {
+    let raw = "Item Class: Two Hand Swords\nRarity: Unique\nSable Edge\nCovetous Blade\n--------\nQuality: +20% (augmented)\nPhysical Damage: 320-485 (augmented)\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.25\n--------\nRequirements:\nLevel: 65\n--------\nSockets: S S\n--------\nItem Level: 82\n--------\n36% increased Physical Damage (rune)\n--------\n{ Implicit Modifier }\nLeeches 18.57(15.00-20.00)% of Physical Damage as Life (implicit)\n--------\n{ Unique Modifier }\n268(250-350)% increased Physical Damage\n{ Unique Modifier }\n+3(1-3) to Level of all Melee Skills\n{ Unique Modifier }\n+18(11-21) to Strength\n+18(11-21) to Dexterity\n+18(11-21) to Intelligence\n--------\nNot Cultivated Vaal Unique\nModifiable";
+    let item = parse(raw).unwrap();
+    for m in &item.mods {
+        eprintln!("{} :: {} :: {:?}", m.id, m.caption, m.roll);
+    }
+    for (id,roll) in [
+        ("equipment_filters.dps",503.13),
+        ("equipment_filters.pdps",503.13),
+        ("equipment_filters.rune_sockets",2.),
+        ("equipment_filters.crit",5.),
+        ("equipment_filters.aps",1.25),
+        ("pseudo.pseudo_total_attributes",54.),
+        ("pseudo.pseudo_total_strength",18.),
+        ("pseudo.pseudo_total_dexterity",18.),
+        ("pseudo.pseudo_total_intelligence",18.),
+    ] { assert!(item.mods.iter().any(|m| m.id==id && m.roll==Some(roll)), "{id}"); }
+    assert!(item.mods.iter().any(|m| m.roll==Some(18.57)), "leech");
+    assert!(item.mods.iter().any(|m| m.roll==Some(268.)), "weapon modifier");
+    assert!(item.mods.iter().any(|m| m.roll==Some(3.) && m.caption.contains("Melee Skills")), "melee");
+    let q = build(&item,
+        &[Choice{id:"pseudo.pseudo_total_attributes".into(),min:Some(54.),max:None},
+          Choice{id:"misc_filters.mutated:false".into(),min:None,max:None}],true,false);
+    assert_eq!(q["query"]["filters"]["misc_filters"]["filters"]["mutated"]["option"], "false");
+    assert_eq!(q["query"]["stats"][0]["filters"][0]["id"],"pseudo.pseudo_total_attributes");
+    assert_eq!(q["query"]["stats"][0]["filters"][0]["value"]["min"],54.);
+    // User-selected explicit rolls, distinct from the rune's identical stat hash.
+    let q = execute(Request::Build {
+        item,
+        selected: vec![
+            Choice { id: "explicit.stat_1509134228".into(), min: Some(268.), max: None },
+            Choice { id: "explicit.stat_9187492".into(), min: Some(3.), max: None },
+        ],
+        exact_base: true,
+        in_person: false,
+        options: Some(ListingOptions {
+            status: ListingStatus::InstantBuyout,
+            currency: ListingCurrency::Divine,
+            ..Default::default()
+        }),
+    }).unwrap();
+    assert_eq!(q["query"]["name"], "Sable Edge");
+    assert_eq!(q["query"]["type"], "Covetous Blade");
+    assert_eq!(q["query"]["status"]["option"], "securable");
+    assert_eq!(q["query"]["filters"]["trade_filters"]["filters"]["price"]["option"], "divine");
+    assert!(q["query"]["filters"]["misc_filters"].is_null());
+    assert_eq!(q["query"]["stats"], json!([{"type":"and","filters":[
+        {"id":"explicit.stat_1509134228","value":{"min":268}},
+        {"id":"explicit.stat_9187492","value":{"min":3}}
+    ]}]));
+    assert!(!parse(&raw.replace("Not Cultivated Vaal Unique","")).unwrap().mods.iter().any(|m| m.id.starts_with("misc_filters.mutated:")));
+}
+
+#[cfg(test)]
+mod trade42_review {
+    use super::*;
+    fn jewel(body:&str)->Item {
+        parse(&format!("Item Class: Jewels\nRarity: Rare\nTest Stone\nTime-Lost Diamond\n--------\n{body}")).unwrap()
+    }
+    #[test]
+    fn chronomancy_uses_the_printed_roll_and_stat_scope() {
+        // Identical suffix. Each query uses a printed roll per notable, never the
+        // tree's effective total (e.g. five notables) or the trap-only modifier.
+        let cases = [
+            ("Jewels", "Time-Lost Emerald", "Notable Passive Skills in Radius also grant 3% increased Cooldown Recovery Rate", "explicit.stat_2149603090", 3., None),
+            ("Boots", "Iron Greaves", "24% increased Cooldown Recovery Rate", "explicit.stat_1004011302", 24., Some(30.)),
+            ("Boots", "Iron Greaves", "30% increased Cooldown Recovery Rate", "explicit.stat_1004011302", 30., None),
+            ("Jewels", "Time-Lost Emerald", "Notable Passive Skills in Radius also grant 3% increased Cooldown Recovery Rate for throwing Traps", "explicit.stat_93265040", 3., None),
+        ];
+        for (class, base, line, id, roll, max) in cases {
+            let item = parse(&format!("Item Class: {class}\nRarity: Magic\n{base} of Chronomancy\n--------\n{line}")).unwrap();
+            let relevant:Vec<_> = item.mods.iter().filter(|m|m.id.starts_with("explicit.stat_")).collect();
+            assert_eq!(relevant.len(), 1, "{line} {:?}",item.mods);
+            assert_eq!(relevant[0].id,id);
+            assert_eq!(relevant[0].roll,Some(roll));
+            let query=build(&item,&[Choice{id:relevant[0].id.clone(),min:relevant[0].roll,max}],false,false);
+            let url=link("Conquerors of Wraeclast",&query).unwrap();
+            let raw=URL_SAFE.decode(url.rsplit('/').next().unwrap()).unwrap();
+            let decoded:Value=serde_json::from_reader(GzDecoder::new(&raw[..])).unwrap();
+            let filters=&decoded["stats"][0]["filters"];
+            assert_eq!(filters.as_array().unwrap().len(),1);
+            assert_eq!(filters[0]["id"],id);
+            assert_eq!(filters[0]["value"]["min"].as_f64(),Some(roll));
+            assert_eq!(filters[0]["value"]["max"].as_f64(),max);
+            println!("{} | {} | {}",base,line,filters);
+        }
+    }
+    #[test]
+    fn jewel_source_scope_is_distinct_from_generic() {
+        let a=jewel("Recover 2% of maximum Mana on Kill");
+        assert!(a.mods.iter().any(|m|m.id=="explicit.stat_1604736568" && m.roll==Some(2.)));
+        let b=parse("Item Class: Rings\nRarity: Rare\nOther\nGold Ring\n--------\nRecover 2% of maximum Mana on Kill").unwrap();
+        assert!(b.mods.iter().any(|m|m.id=="explicit.stat_1030153674"));
+    }
+    #[test]
+    fn passive_radius_name_seed_and_skill_options_survive_link() {
+        for (text,id,roll) in [
+            ("Passives in Radius of Giant's Blood can be Allocated\nwithout being connected to your tree","explicit.stat_2422708892|32349",None),
+            ("Remembrancing 4731 songworthy deeds by the line of Vorana\nPassives in radius are Conquered by the Kalguur","explicit.stat_3418580811|21",Some(4731.)),
+            ("+3 to Level of all Attrition Skills","explicit.stat_448592698|5",Some(3.)),
+            ("Allocates Barbaric Strength","explicit.stat_2954116742|50562",None),
+            ("50% increased Effect of Jewel Socket Passive Skills\ncontaining Corrupted Magic Jewels","explicit.stat_461663422",Some(50.)),
+            ("Notable Passive Skills in Radius also grant 4% increased Attack Speed","explicit.stat_2822644689",Some(4.)),
+            ("9% increased Damage while you have an active Charm","explicit.stat_627767961",Some(9.))
+        ] {
+            let item=jewel(text);
+            assert!(item.mods.iter().any(|m|m.id==id&&m.roll==roll),"{id} {text} {:?}",item.mods);
+            let envelope=build(&item,&[Choice{id:id.to_owned(),min:roll,max:None}],false,false);
+            let url=link("Conquerors of Wraeclast",&envelope).unwrap();
+            let raw=URL_SAFE.decode(url.rsplit('/').next().unwrap()).unwrap();
+            let result:Value=serde_json::from_reader(GzDecoder::new(&raw[..])).unwrap();
+            assert_eq!(result["stats"][0]["filters"][0]["id"],id);
+            if let Some(n)=roll {assert_eq!(result["stats"][0]["filters"][0]["value"]["min"].as_f64(),Some(n));}
+        }
+        let unknown=jewel("Passives in Radius of Imaginary Keystone can be Allocated\nwithout being connected to your tree");
+        assert!(!unknown.mods.iter().any(|m|m.id.starts_with("explicit.stat_2422708892")));
+    }
+    #[test]
+    fn fixed_counts_are_not_rolls() {
+        let a=jewel("5% increased Area of Effect for Attacks per 10 Intelligence");
+        let b=jewel("5% increased Area of Effect for Attacks per 15 Intelligence");
+        assert!(a.mods.iter().any(|m|m.id=="explicit.stat_434750362"&&m.roll==Some(5.)));
+        assert!(!b.mods.iter().any(|m|m.id=="explicit.stat_434750362"));
+    }
+    #[test]
+    fn rune_and_corruption_are_independent() {
+        let id="rune.stat_3372524247";
+        assert!(CATALOG.captions.contains_key(id));
+        for raw in ["+13% to Fire Resistance (rune)", "{ Rune Modifier }\n+13% to Fire Resistance"] {
+            let a=jewel(&format!("{raw}\n--------\nCorrupted"));
+            assert!(a.corrupted);
+            assert!(a.mods.iter().any(|m|m.id==id&&m.roll==Some(13.)));
+            assert!(!a.mods.iter().any(|m|m.id=="explicit.stat_3372524247"));
+            let q=build(&a,&[Choice{id:"misc_filters.corrupted:true".into(),min:None,max:None}],false,false);
+            assert_eq!(q["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],"true");
+        }
+        assert!(!jewel("Corrupted Blood cannot be inflicted on you").corrupted);
+    }
+    #[test]
+    fn associated_skill_and_jewel_collision_do_not_guess() {
+        let a=jewel("Grants Skill: Level 13 Raise Shield");
+        assert!(a.mods.iter().any(|m|m.id=="skill.shield_block" && m.roll==Some(13.)));
+        let b=jewel("+2 to Level of all Skeletal Sniper Skills");
+        assert!(!b.mods.iter().any(|m|m.id.starts_with("explicit.stat_448592698|")));
+    }
+    #[test]
+    fn no_partial_line_match_across_headers_or_separators() {
+        for mid in ["--------","{ Rune Modifier }"] {
+            let a=jewel(&format!("50% increased Effect of Jewel Socket Passive Skills\n{mid}\ncontaining Corrupted Magic Jewels"));
+            assert!(!a.mods.iter().any(|m|m.id=="explicit.stat_461663422"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_affinity {
+    use super::*;
+    #[test] fn native_affinity_keeps_each_pipe_id_and_weight(){
+        let filters:Vec<_>=[("2541588780|7",45),("3850797892|28",35),("1867001943|5",20),("2541588780|17",38),("2541588780|5",30),("3850797892|29",30)].into_iter()
+        .map(|(id,weight)|json!({"id":format!("explicit.stat_{id}"),"value":{"weight":weight}})).collect();
+        let q=json!({"status":{"option":"securable"},"name":"Pale Sovereign's Demand","type":"Diamond","stats":[{"type":"weight","filters":filters,"value":{"min":80}}]});
+        let url=link("Conquerors of Wraeclast",&json!({"query":q})).unwrap();
+        let gz=URL_SAFE.decode(url.rsplit('/').next().unwrap()).unwrap();
+        assert_eq!(serde_json::from_reader::<_,Value>(GzDecoder::new(gz.as_slice())).unwrap(),q);
+        for bad in [json!({"id":"explicit.stat_2541588780","value":{"option":7}}),json!({"id":"explicit.stat_2541588780|9999"})]{
+            assert!(link("Standard",&json!({"query":{"stats":[{"type":"and","filters":[bad]}]}})).is_err());
+        }
+    }
 }

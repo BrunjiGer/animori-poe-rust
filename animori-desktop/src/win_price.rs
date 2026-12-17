@@ -67,6 +67,7 @@ pub(super) const CONNECT_ACCOUNT: i32 = 334;
 pub(super) const MARKET_TRACK: i32 = 335;
 pub(super) const CRITERIA_REVIEW: i32 = 336;
 pub(super) const CLEAR_ITEM_FILTERS: i32 = 337;
+pub(super) const NAME_BASE_TRADE: i32 = 338;
 pub(super) const MARKET_SCROLL: u32 = WM_APP+81;
 
 
@@ -162,6 +163,7 @@ pub(super) unsafe fn draw_mod_ink(d: &DRAWITEMSTRUCT) {
             m.font,
             m.dpi,
         );
+        tactile::ink(&inset,Some(d.itemID),item.is_some_and(|r|r.enabled),compact::PANEL);
     });
 }
 
@@ -337,6 +339,7 @@ impl App {
             compact::MOD_ROW * 2,
         );
         SetWindowSubclass(self.c.tooltip, Some(tooltip_click), 795, 0);
+        tactile::attach(self.c.tooltip,true);
         self.publish_mod_ink();
         self.fill_tooltip();
 
@@ -370,10 +373,12 @@ impl App {
         self.c.offer_status = self.control("STATIC", "", 0, 2 | 0x4000, 0, 0, 150, 19);
         self.c.estimate = self.control("STATIC", "", 0, 0x4080, 0, 0, 190, 19);
         show(self.c.offer_status, "Asking prices");
-        // Only an explicit new Alt+E on a stack can request the league
-        // Currency table. Do not send the item, retry or displace an Alt+F scan.
-        if !resume && !self.fixture && self.currency_stack().is_some() && !self.pricing.is_loading() {
-            self.request_prices(&["Currency"], false);
+        // Only a new item check can request its aggregate economy category.
+        // Do not send the item name or displace a running/queued Alt+F scan.
+        if !resume && !self.fixture && !self.pricing.is_loading()
+            && let Some(feeds) = self.price_reference_feeds()
+        {
+            self.request_prices(feeds, false);
         }
         self.update_price_reference();
         let saved = self
@@ -461,9 +466,7 @@ impl App {
         let track=self.control("STATIC","",MARKET_TRACK,0x100,0,0,7,12);
         SetWindowLongW(track,GWL_EXSTYLE,GetWindowLongW(track,GWL_EXSTYLE)|WS_EX_TRANSPARENT as i32);
         SetWindowSubclass(track,Some(track_input),824,0);
-        self.c.no_offers = self.label(if self.fixture { "Choose criteria, then search listings." } else {
-            "Live listings are not bundled. Use Open on PoE Trade."
-        }, 30, 0, w - 62, 45);
+        self.c.no_offers = self.label("Choose criteria, then search listings.", 30, 0, w - 62, 45);
         self.c.details = self.control(
             "EDIT",
             "",
@@ -482,7 +485,11 @@ impl App {
         self.c.preview_name = self.control("STATIC", "", 0, 0x4080, 22, 0, w - 136, 22);
         self.c.offer_details = self.btn("Back · Esc", OFFER_DETAILS, w - 113, 0, 95);
         let search = self.btn(
-            if self.fixture { "Search listings" } else { "Market not bundled" },
+            if self.fixture || self.settings.anonymous_listings {
+                "Search listings"
+            } else {
+                "Enable browser search"
+            },
             BCHECK,
             20,
             568,
@@ -491,8 +498,9 @@ impl App {
         self.place(search, 20, 568, 157, 31);
         self.c.more = self.btn("Next page", MORE_OFFERS, 184, 568, 94);
         self.place(self.c.more, 184, 568, 94, 31);
-        let trade = self.btn("Open on PoE Trade", BOPEN, 285, 568, 136);
+        let trade = self.btn("Open trade site", BOPEN, 285, 568, 136);
         self.place(trade, 285, 568, 136, 31);
+        self.btn("Name + Base ↗", NAME_BASE_TRADE, 18, 0, 122);
         self.btn("0 item filters", CRITERIA_REVIEW, 24, 0, 242);
         self.btn("Clear item filters", CLEAR_ITEM_FILTERS, 308, 0, 138);
         self.btn("Advanced", PRICE_ADVANCED, 315, 0, 106);
@@ -538,12 +546,14 @@ impl App {
         self.set_offer_visible(false);
         self.update_filter_count();
         self.publish_style();
-        self.status(if !self.fixture {
-            "Public preview · Open on PoE Trade for live listings."
-        } else if resume {
+        self.status(if resume {
             "Restored filters. Search for fresh listings."
-        } else {
+        } else if self.fixture {
             "Preview fixtures · no market requests"
+        } else if !self.settings.anonymous_listings {
+            "Open on PoE Trade for live listings."
+        } else {
+            "Enter opens live listings in your browser."
         });
         theme::redraw(self.root);
     }
@@ -583,17 +593,67 @@ impl App {
                     };
                     let hidden = has_attr && f.id.starts_with("explicit.") && is_single_attribute(&raw);
                     let priority = Self::mod_priority(&f.id);
-                    ((hidden, priority), tooltip_ui::Line { text: clean_mod_caption(&raw), index: Some(i) })
+                    let mut text=clean_mod_caption(&raw.replace('\n'," "));
+                    if let Some((source, stat)) = f.id.split_once('.') && stat.starts_with("stat_")
+                        && self.filters.iter().enumerate().any(|(n, other)| {
+                            other.id != f.id && self.searchable_filter(n)
+                                && other.id.split_once('.').is_some_and(|(_, h)| h == stat)
+                        })
+                    {
+                        match source {
+                            "implicit" => text.push_str(" · Implicit"),
+                            "explicit" => text.push_str(" · Explicit"),
+                            "fractured" => text.push_str(" · Fractured"),
+                            "enchant" => text.push_str(" · Enchant"),
+                            "rune" => text.push_str(" · Rune"),
+                            "crafted" => text.push_str(" · Crafted"),
+                            _ => {},
+                        }
+                    }
+                    match f.id.split_once('.').map(|(_,hash)|hash) {
+                        Some("stat_210067635") if !text.to_ascii_lowercase().contains("(local)") =>
+                            text.push_str(" · Local"),
+                        Some("stat_681332047") if !text.to_ascii_lowercase().contains("(global)") =>
+                            text.push_str(" · Global"),
+                        _ => (),
+                    }
+                    ((hidden, priority), tooltip_ui::Line { text, index: Some(i) })
                 }).collect();
             rows.sort_by_key(|(p,_)| *p);
             let mut displayed:Vec<_>=rows.into_iter().map(|(_,r)|r).collect();
             // Keep unfamiliar and ambiguous raw affixes readable, but
             // never create a checkbox/range or send an inferred stat ID.
+            let mut recognized = std::collections::HashMap::<&str,usize>::new();
+            for (i,mod_json) in self.item["Mods"].as_array().into_iter().flatten().enumerate() {
+                if self.searchable_filter(i) && let Some(actual)=mod_json["Actual"].as_str() {
+                    for line in actual.lines() { *recognized.entry(line.trim()).or_default()+=1; }
+                }
+            }
             for raw in &card.modifiers {
-                if old.iter().any(|l| l.text==*raw && l.index.is_some_and(|i| self.searchable_filter(i))) {
+                if matches!(raw.as_str(),"Modifiable" | "Mirrored" | "Unidentified"
+                    | "Not Cultivated Vaal Unique" | "Cultivated Vaal Unique") { continue; }
+                // Identical rolled text can legitimately belong to an implicit and
+                // an explicit. Account for each resolved source once; don't add a
+                // fake read-only duplicate when both IDs are already present.
+                if let Some(n)=recognized.get_mut(raw.trim()) && *n>0 {
+                    *n-=1;
                     continue;
                 }
-                let text=format!("{} · Not searchable",clean_mod_caption(raw));
+                let reason=self.item["BlockedMods"].as_array().into_iter().flatten()
+                    .find(|x|x["Actual"].as_str()==Some(raw.as_str()))
+                    .and_then(|x|x["Reason"].as_str());
+                let tag=match reason {
+                    Some("ambiguous")=>"Ambiguous trade stat",
+                    Some("unknown_class")=>"Item class needed",
+                    Some("unverified_scope")=>"Unverified local/global stat",
+                    Some("duplicate")=>"Duplicate trade ID",
+                    Some("unknown_source")=>"Unknown modifier source",
+                    Some("unverified_variant")=>"Unverified modifier wording",
+                    _ if self.item["Unique"]==true && raw.starts_with("Grants Skill:") => "Skill, not a stat filter",
+                    _ if self.item["Unique"]==true => "No verified trade stat",
+                    _=>"Not searchable",
+                };
+                let text=format!("{} · {tag}",clean_mod_caption(raw));
                 if !displayed.iter().any(|l|l.text==text && l.index.is_none()){
                     displayed.push(tooltip_ui::Line{text,index:None});
                 }
@@ -686,6 +746,7 @@ impl App {
             }
         }
         self.update_filter_count();
+        self.layout_price();
         self.invalidate();
     }
 
@@ -741,6 +802,7 @@ impl App {
                     low,
                     high,
                     enabled,
+                    manual: false,
                 })
             })
             .collect();
@@ -767,6 +829,8 @@ impl App {
                 }
             }
         }
+        let class=self.raw_item.lines().find_map(|s|s.strip_prefix("Item Class:")).unwrap_or("");
+        crate::toolkit::decide(&self.tools.prefs.rules,self.item["Category"].as_str().unwrap_or(""),class,&mut picks);
         let mut seen=std::collections::HashSet::new();
         let duplicates=picks.iter().filter_map(|f| (!seen.insert(f.id.clone())).then_some(f.id.clone())).collect::<std::collections::HashSet<_>>();
         for f in &mut picks {if duplicates.contains(&f.id){f.enabled=false;}}
@@ -916,7 +980,25 @@ impl App {
         self.filters.iter().any(|f|f.roll.is_some()) || self.can_relax_base() || self.has_cultivated()
     }
     pub(super) fn mod_origin(&self)->i32 {
-        compact::MOD_Y + if self.can_relax_base() || !self.unique_candidates().is_empty() || self.currency_stack().is_some() {24} else {0}
+        compact::MOD_Y + if self.can_relax_base() || !self.unique_candidates().is_empty()
+            || self.price_reference_feeds().is_some() || self.unique_index_note().is_some() {24} else {0}
+    }
+
+    pub(super) fn unique_index_note(&self) -> Option<String> {
+        use market::UniqueIndex;
+        match market::unique_index(&self.item) {
+            UniqueIndex::Untradeable => Some("Item marked untradeable · no trade search".into()),
+            UniqueIndex::Unverified => Some("Exact pair not in saved catalog · try Name + Base".into()),
+            UniqueIndex::Indexed => {
+                let missing = self.tooltip.iter().filter(|r| r.index.is_none()
+                    && !r.text.ends_with(" · Skill, not a stat filter")).count();
+                (missing != 0).then(|| format!(
+                    "{missing} line{} lack{} verified filters · try Name + Base",
+                    if missing == 1 {""} else {"s"}, if missing == 1 {"s"} else {""}
+                ))
+            }
+            UniqueIndex::Other => None,
+        }
     }
     unsafe fn update_rail(&self) {
         let mut slots=Vec::new();
@@ -1036,16 +1118,33 @@ impl App {
         }
         self.place(self.c.more,18,self.view_size.1-25,94,24);
         self.place(self.c.status,116,self.view_size.1-21,334,19);
-        self.place(GetDlgItem(self.root,BOPEN),102,l.source,262,26);
+        let open=GetDlgItem(self.root,BOPEN);
+        let fallback=GetDlgItem(self.root,NAME_BASE_TRADE);
+        let index=market::unique_index(&self.item);
+        let with_identity = matches!(index, market::UniqueIndex::Indexed | market::UniqueIndex::Unverified);
+        let regular = index.blocks_regular_search().is_none();
+        EnableWindow(open, regular as i32);
+        EnableWindow(GetDlgItem(self.root,BCHECK), regular as i32);
+        self.place(open,102,l.source,262,26);
+        self.place(fallback,18,l.source,122,26);
+        ShowWindow(fallback, if with_identity { SW_SHOWNA } else { SW_HIDE });
         let check=GetDlgItem(self.root,BCHECK);
-        if !self.fixture {
-            ShowWindow(check,SW_HIDE);
-        } else if !self.offer_opt_in_pending {
+        if (self.fixture || self.settings.anonymous_listings) && !self.offer_opt_in_pending {
             self.place(check,389,l.source,63,26);
         } else {
             self.place(check,292,l.source,160,26);
-            self.place(GetDlgItem(self.root,BOPEN),46,l.source,240,26);
+            self.place(open,46,l.source,240,26);
         }
+        if with_identity {
+            // Keep both explicit browser actions compact on the same foot
+            // line: one keeps item filters, one uses the exact pair only.
+            if index == market::UniqueIndex::Unverified {
+                self.place(fallback,18,l.source,247,26);
+            }
+            let compact_link = !((self.fixture || self.settings.anonymous_listings) && !self.offer_opt_in_pending);
+            self.place(open,145,l.source,if compact_link {141}else{228},26);
+        }
+        ShowWindow(open, if index == market::UniqueIndex::Unverified { SW_HIDE } else { SW_SHOWNA });
         // Advanced takes over the ledger region; offer rows/scroll stay intact.
         for (h, x, y, width, height) in [
             (self.c.advanced_heading, 20, l.header, 220, 25),
@@ -1181,7 +1280,7 @@ impl App {
     }
     fn compact_count(&self) -> usize {
         let available=self.tooltip.len().saturating_sub(self.grouped_hidden_rows());
-        self.count_in_budget(available.min(compact::COMPACT_MODS), 0, 340)
+        self.count_in_budget(available.min(if self.tools.prefs.compact {4} else {compact::COMPACT_MODS}), 0, 340)
     }
     fn mod_visible_count(&self) -> usize {
         if self.folded_mods {return 0;}
@@ -1378,13 +1477,21 @@ impl App {
             visible_style(self.c.currency) && visible_style(self.c.purchase) && visible_style(self.c.listed),
             "Primary market controls must stay in view"
         );
-        let trade = GetDlgItem(self.root, BOPEN);
-        ensure!(inside(trade) && visible_style(trade) && IsWindowEnabled(trade) != 0
-            && window_text(trade) == "Open on PoE Trade",
+        let index=market::unique_index(&self.item);
+        let default_trade = GetDlgItem(self.root, BOPEN);
+        let fallback = GetDlgItem(self.root, NAME_BASE_TRADE);
+        let trade = if index == market::UniqueIndex::Unverified { fallback } else { default_trade };
+        ensure!(inside(trade) && visible_style(trade)
+            && (IsWindowEnabled(trade) != 0) == (index != market::UniqueIndex::Untradeable),
             "The official trade action must be available on the primary footer");
         let search = crate::window_surface::root_rect(GetDlgItem(self.root, BCHECK)).context("search action")?;
         let page = crate::window_surface::root_rect(self.c.more).context("page action")?;
         let open = crate::window_surface::root_rect(trade).context("official trade action")?;
+        if index == market::UniqueIndex::Indexed {
+            ensure!(inside(fallback) && visible_style(fallback)
+                && crate::window_surface::root_rect(fallback).is_some_and(|r| r.top == open.top && r.right < open.left),
+                "Name + Base needs its own reachable, non-overlapping browser action");
+        }
         ensure!(search.top == open.top && page.top > open.bottom &&
             open.right < search.left, "Search and official trade link must share a row; paging is below the ledger");
         if self.price_advanced {
@@ -1531,8 +1638,43 @@ impl App {
         compact::stack_size(&self.raw_item)
     }
 
+    fn lineage_name(&self) -> Option<&str> {
+        if self.item["Category"] != "gem.supportgem" || self.item["Unidentified"] == true {
+            return None;
+        }
+        // A supported item's full title is a candidate; only membership by
+        // full name in the Lineage feed confirms an estimate for that gem.
+        let name = self.item["Name"].as_str().or_else(|| self.item["Base"].as_str())?;
+        (!name.is_empty() && !name.starts_with("Uncut ")).then_some(name)
+    }
+
+    pub(super) fn price_reference_feeds(&self) -> Option<&'static [&'static str]> {
+        if self.lineage_name().is_some() {
+            Some(&[crate::prices::LINEAGE_FEED])
+        } else if self.currency_stack().is_some() {
+            Some(&["Currency"])
+        } else {
+            None
+        }
+    }
+
     pub(super) unsafe fn update_price_reference(&self) {
-        show(self.c.estimate, if self.fixture { "SAMPLE LISTINGS" } else { "TRADE LISTINGS" });
+        show(self.c.estimate, if self.fixture { "SAMPLE LISTINGS" } else { "LIVE ON TRADE" });
+        if let Some(name) = self.lineage_name() {
+            let now = chrono::Utc::now();
+            let note = match self.book.lineage_quote(name, self.settings.league(), now) {
+                Some((value, age)) => {
+                    let source = if self.fixture { "Sample poe.ninja estimate" } else { "poe.ninja cache" };
+                    format!("Lineage · {source} ~{value} · checked {age}m ago")
+                }
+                None if self.pricing.is_loading() => "Checking poe.ninja Lineage prices…".to_owned(),
+                None if self.pricing.state(Instant::now()).is_some() => "poe.ninja Lineage estimate unavailable".to_owned(),
+                None => "No exact recent poe.ninja Lineage estimate".to_owned(),
+            };
+            show(self.c.inspector_note, &note);
+            InvalidateRect(self.root, null(), 0);
+            return;
+        }
         let Some((amount, capacity)) = self.currency_stack() else { return; };
         let name = self.item["Name"].as_str()
             .or_else(|| self.item["Base"].as_str()).unwrap_or_default();
@@ -1544,7 +1686,7 @@ impl App {
             .filter(|q| q.fresh && (q.value * f64::from(amount)).is_finite()) {
             let unit = self.book.format(q.value, &self.settings.price_unit);
             let total = self.book.format(q.value * f64::from(amount), &self.settings.price_unit);
-            let source = if self.fixture { "Sample" } else { "poe.ninja" };
+            let source = if self.fixture { "Sample" } else { "poe.ninja cache" };
             if amount == 1 {
                 format!("{label} · {source} ~{unit} each · {}m", q.age_minutes)
             } else {
@@ -1593,6 +1735,26 @@ impl App {
             .collect()
     }
 
+    // Replace only an unchanged automatic duplicate. If the player has
+    // chosen or edited both life predicates, keep both as requested.
+    pub(super) fn note_manual_filter(&mut self, index: usize) -> bool {
+        let Some(f)=self.filters.get_mut(index) else {return false;};
+        f.manual = true;
+        if !f.enabled || f.id != "explicit.stat_3299347043" || f.low.is_empty() || !f.high.is_empty() {
+            return false;
+        }
+        let low=f.low.clone();
+        let roll=f.roll;
+        for total in &mut self.filters {
+            if total.enabled && !total.manual && total.id=="pseudo.pseudo_total_life"
+                && total.low==low && total.high.is_empty() && total.roll==roll {
+                total.enabled=false;
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) unsafe fn save_range_fields(&mut self) -> bool {
         let Some(index) = self.range_edit else {
             return false;
@@ -1608,6 +1770,7 @@ impl App {
         f.low = low;
         f.high = high;
         f.enabled = true;
+        self.note_manual_filter(index);
         self.update_filter_count();
         true
     }
@@ -1649,9 +1812,10 @@ impl App {
         if edit_only && !numeric {
             return;
         }
-        if !edit_only {
+        let replaced = if !edit_only {
             f.enabled = !f.enabled;
-        }
+            self.note_manual_filter(index)
+        } else { false };
         let enable_editor = numeric && edit_only;
         let old = self.range_edit;
         self.range_edit = enable_editor.then_some(index);
@@ -1666,6 +1830,10 @@ impl App {
             self.invalidate();
         } else if changed || !edit_only {
             self.refresh_comparison_matches();
+        }
+        if replaced {
+            show(self.c.no_offers,"Your explicit Life filter replaces the preset Total Life.");
+            self.status("Using your explicit Life selection. Total Life can be selected separately.");
         }
         if edit_only
             && self.range_edit.is_some()
@@ -1805,6 +1973,12 @@ impl App {
         }
         if self.item["Unidentified"]==true && pick.is_none(){
             rows.push("Unrevealed item: current search is by base, not by name.".into());
+        }
+        if let Some(note)=self.unique_index_note() {
+            rows.push(note);
+        }
+        if matches!(market::unique_index(&self.item), market::UniqueIndex::Indexed | market::UniqueIndex::Unverified) {
+            rows.push("Name + Base opens the official site with this exact pair and the market options. It leaves these item filters unchanged.".into());
         }
         rows.push(format!("Market: {} · {} · {}",
             window_text(self.c.currency),window_text(self.c.purchase),window_text(self.c.listed)));
@@ -1975,7 +2149,8 @@ impl App {
 
     unsafe fn paint_card_text(&self) {
         let offer = self.full_offer.and_then(|i| self.offers.get(i));
-        let normal = offer.is_none() && !self.showing_raw && !self.showing_criteria && !self.price_advanced;
+        let check=self.stone()&&offer.is_none()&&!self.showing_raw&&!self.showing_criteria&&!self.price_advanced&&self.offers.is_empty();
+        let normal = !check && offer.is_none() && !self.showing_raw && !self.showing_criteria && !self.price_advanced;
         let detail = !normal && !self.price_advanced;
         let track=GetDlgItem(self.root,MARKET_TRACK);
         let mut ledger:RECT=std::mem::zeroed();
@@ -1996,7 +2171,13 @@ impl App {
                 SW_HIDE
             },
         );
-        if let Some(row) = offer {
+        if check {
+            let b=&self.tools.prefs.builds[self.tools.prefs.active];
+            let text=b.check(&self.raw_item).unwrap_or_else(|e|format!("Checks unavailable: {e}"));
+            show(self.c.details,&text);
+            show(self.c.preview_name, "WAYSTONE WARNINGS");
+            ShowWindow(self.c.offer_details,SW_HIDE);
+        } else if let Some(row) = offer {
             let mut lines = vec![
                 format!("{} {}  •  Listed ask", row.price, row.currency),
                 String::new(),
@@ -2095,8 +2276,16 @@ impl App {
         self.expanded_body = show_rows;
         self.layout_price();
         self.sync_page_button();
-        if !show_rows {
-            show(self.c.no_offers, if !self.tooltip.is_empty() {
+        if !show_rows && let Some(error) = &self.offer_error {
+            show(self.c.no_offers, &error.to_string());
+        } else if !show_rows {
+            show(self.c.no_offers, if market::unique_index(&self.item) == market::UniqueIndex::Untradeable {
+                "The copied tooltip marks this item untradeable."
+            } else if market::unique_index(&self.item) == market::UniqueIndex::Unverified {
+                "Try the exact name and base on PoE Trade. This pair is not in the saved catalog."
+            } else if !self.fixture {
+                "In-app live listings unavailable. Choose your filters, then use Open on PoE Trade."
+            } else if !self.tooltip.is_empty() {
                 "Choose criteria and run a search."
             } else if self.item["Unidentified"] == true {
                 if self.unique_candidates().is_empty() {
@@ -2193,8 +2382,8 @@ impl App {
 
     pub(super) unsafe fn sync_page_button(&self) {
         self.advanced_caption();
-        if self.fixture && !self.offer_opt_in_pending {
-            show(GetDlgItem(self.root, BCHECK), if self.offer_window.is_some() {"Refresh"} else {"Search listings"});
+        if !self.offer_opt_in_pending && (self.fixture || self.settings.anonymous_listings) {
+            show(GetDlgItem(self.root, BCHECK), if !self.fixture{"Trade"}else if self.offer_window.is_some() {"Refresh"} else {"Search listings"});
         }
         let page = (self.cursor.is_some() || self.recovery.is_some()) && !self.price_advanced;
         show(self.c.more, match self.recovery {
@@ -2290,6 +2479,263 @@ impl App {
         self.update_price_reference();
         self.book = original;
         Ok(())
+    }
+
+    pub(super) unsafe fn verify_lineage(&mut self, scene: &str) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use crate::{price_flow::{Decision, Request}, prices::{Book, LINEAGE_FEED, Refresh}};
+        ensure!(self.fixture);
+        let now = chrono::Utc::now();
+        let league = self.settings.league().to_owned();
+        let known = scene == "price-lineage";
+        let unrelated = scene == "price-lineage-unrelated";
+        let expected: Option<&[&str]> = if unrelated { None } else { Some(&[LINEAGE_FEED]) };
+        ensure!(self.price_reference_feeds() == expected);
+        let query_before = self.current_query().map_err(anyhow::Error::msg)?;
+        if known { ensure!(query_before["query"]["type"] == "Doedre's Undoing", "{query_before}"); }
+        let request = Request { league: league.clone(), feeds: vec![LINEAGE_FEED], manual: false };
+        ensure!(self.pricing.request(&request, Instant::now()) == Decision::Start);
+        self.update_price_reference();
+        if !unrelated {
+            ensure!(window_text(self.c.inspector_note) == "Checking poe.ninja Lineage prices…");
+        }
+        let mut fixture = Book { league: league.clone(), ..Book::default() };
+        // A representative documented response and example values; the
+        // window always labels this offline proof as Sample.
+        let wire = json!({
+            "core":{"primary":"divine","rates":{"chaos":27.36}},
+            "items":[{"id":"sample-doedre","name":"Doedre's Undoing"},
+                     {"id":"sample-morrigan","name":"Mórrigan's Insight"}],
+            "lines":[{"id":"sample-doedre","primaryValue":2.64},
+                     {"id":"sample-morrigan","primaryValue":9.8}]
+        });
+        crate::prices::apply_feed(&mut fixture, LINEAGE_FEED, 200, None, Some(&wire), now)
+            .map_err(anyhow::Error::msg)?;
+        let (tx, rx) = mpsc::channel();
+        self.prices_update = Some(PriceJob { req: request, rx });
+        tx.send(Refresh { book: fixture, updated: 1, retained: 0, failures: Vec::new() })?;
+        self.receive_book();
+        let persisted = self.store.book()?;
+        ensure!(persisted.lineage_quote("Doedre's Undoing", &league, now) == Some(("2.64 div".into(), 0)),
+            "A Lineage-only fetch must populate the exact same-league cache");
+        let note = window_text(self.c.inspector_note);
+        if known {
+            ensure!(note.contains("Sample poe.ninja estimate ~2.64 div"), "{note}");
+            self.book.feeds.get_mut(LINEAGE_FEED).unwrap().checked_at = Some(now - chrono::Duration::minutes(90));
+            self.update_price_reference();
+            ensure!(window_text(self.c.inspector_note) == "No exact recent poe.ninja Lineage estimate");
+            self.book = persisted;
+            self.book.league = "Another league".into();
+            self.update_price_reference();
+            ensure!(window_text(self.c.inspector_note) == "No exact recent poe.ninja Lineage estimate");
+            self.book.league = league;
+            self.update_price_reference();
+            ensure!(window_text(self.c.inspector_note).contains("~2.64 div"));
+        } else if unrelated {
+            ensure!(!note.contains("poe.ninja") && self.price_reference_feeds().is_none(), "{note}");
+        } else {
+            ensure!(note == "No exact recent poe.ninja Lineage estimate", "{note}");
+        }
+        ensure!(self.mod_origin() >= 174 || unrelated);
+        ensure!(self.offers.is_empty() && self.market.is_none());
+        ensure!(self.current_query().map_err(anyhow::Error::msg)? == query_before);
+        ensure!(window_text(self.c.estimate) == "SAMPLE LISTINGS");
+        println!("Lineage venue: {scene}; {}; direct-search query and listings unchanged", window_text(self.c.inspector_note));
+        self.verify_compact_geometry()
+    }
+
+    pub(super) unsafe fn verify_astramentis(&mut self) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        ensure!(self.fixture);
+        let checks = [
+            ("implicit.stat_1379411836", 5., "Implicit"),
+            ("explicit.stat_1379411836", 63., "Explicit"),
+            ("pseudo.pseudo_total_attributes", 204., "204 total to Attributes"),
+        ];
+        for (id, exact, label) in checks {
+            let index = self.filters.iter().position(|f| f.id == id).with_context(|| format!("Missing {id}"))?;
+            ensure!(self.filters[index].roll == Some(exact));
+            let row = self.tooltip.iter().position(|row| row.index == Some(index)).with_context(|| format!("Hidden {id}"))?;
+            ensure!(self.tooltip[row].text.contains(label), "{:?}", self.tooltip[row].text);
+            if !self.filters[index].enabled { self.toggle_tooltip(row, false); }
+            let query = self.current_query().map_err(anyhow::Error::msg)?;
+            ensure!(query["query"]["stats"][0]["filters"].as_array().is_some_and(|filters|
+                filters.iter().any(|f| f["id"] == id && f["value"]["min"].as_f64() == Some(exact)
+                    && f["value"].get("max").is_none())
+                && !filters.iter().any(|f| f["id"] == "explicit.stat_2897413282")), "{query}");
+        }
+        let q = self.current_query().map_err(anyhow::Error::msg)?;
+        ensure!(q["query"]["name"] == "Astramentis" && q["query"]["type"] == "Stellar Amulet", "{q}");
+        ensure!(self.market.is_none() && !self.tooltip.iter().any(|r| r.index.is_none() && r.text.contains("+63")));
+        println!("Astramentis exact native query: {q}");
+        self.verify_compact_geometry()
+    }
+
+    pub(super) unsafe fn verify_unique_spirit_identity(&mut self, scene: &str) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        ensure!(self.fixture);
+        let (wanted, unwanted, value) = match scene {
+            "price-unique-font-spirit" => ("explicit.stat_3984865854", "explicit.stat_1416406066", 45.),
+            "price-unique-idol-spirit" => ("explicit.stat_1416406066", "explicit.stat_3984865854", 13.),
+            _ => {
+                ensure!(!self.filters.iter().any(|f| matches!(f.id.as_str(), "explicit.stat_3984865854" | "explicit.stat_1416406066")));
+                ensure!(self.tooltip.iter().any(|r| r.index.is_none() && r.text.contains("increased Spirit")),
+                    "Unknown proof must preserve the raw row");
+                return self.verify_compact_geometry();
+            }
+        };
+        let index = self.filters.iter().position(|f| f.id == wanted).with_context(|| format!("Missing {wanted}"))?;
+        ensure!(self.filters[index].roll == Some(value));
+        let row = self.tooltip.iter().position(|row| row.index == Some(index)).with_context(|| format!("Hidden {wanted}"))?;
+        if !self.filters[index].enabled { self.toggle_tooltip(row, false); }
+        let q = self.current_query().map_err(anyhow::Error::msg)?;
+        let stats = q["query"]["stats"][0]["filters"].as_array().context("No filter query")?;
+        ensure!(stats.iter().any(|m| m["id"] == wanted && m["value"]["min"].as_f64() == Some(value))
+            && !stats.iter().any(|m| m["id"] == unwanted), "{q}");
+        ensure!(self.market.is_none());
+        println!("Verified scoped unique Spirit query: {q}");
+        self.verify_compact_geometry()
+    }
+
+    pub(super) unsafe fn verify_snakepit(&mut self) -> anyhow::Result<()> {
+        use anyhow::{ensure, Context};
+        ensure!(self.fixture);
+        for (id, caption, min) in [
+            ("explicit.stat_3647242059", "Left ring slot: Projectiles from Spells cannot Chain", None),
+            ("explicit.stat_1555918911", "Right ring slot: Projectiles from Spells Chain 1 times", Some(1.)),
+        ] {
+            let i = self.filters.iter().position(|f| f.id == id).with_context(|| format!("Missing {id}"))?;
+            let row = self.tooltip.iter().position(|r| r.index == Some(i) && r.text.contains(caption))
+                .with_context(|| format!("Preserve full slot caption {caption}"))?;
+            if !self.filters[i].enabled { self.toggle_tooltip(row, false); }
+            let q = self.current_query().map_err(anyhow::Error::msg)?;
+            let stats = q["query"]["stats"][0]["filters"].as_array().context("No filter query")?;
+            ensure!(stats.iter().any(|m| m["id"] == id && m["value"]["min"].as_f64() == min), "{q}");
+        }
+        let q = self.current_query().map_err(anyhow::Error::msg)?;
+        println!("Verified Snakepit slot-specific query: {q}");
+        self.verify_compact_geometry()
+    }
+
+    pub(super) unsafe fn verify_current_unique_proof(&mut self, scene: &str) -> anyhow::Result<()> {
+        use anyhow::{ensure, Context};
+        ensure!(self.fixture);
+        let (wanted, min, fixed) = match scene {
+            "price-unique-aegis" => ("explicit.stat_1574714713", 2., Some("over 4 seconds")),
+            "price-unique-agnar" => ("explicit.stat_518292764", 7., None),
+            "price-unique-aegis-unverified" => {
+                ensure!(!self.filters.iter().any(|f| f.id == "explicit.stat_1574714713"));
+                ensure!(self.tooltip.iter().any(|x| x.index.is_none()
+                    && x.text.contains("over 7 seconds") && x.text.contains("Unverified")));
+                return self.verify_compact_geometry();
+            }
+            _ => anyhow::bail!("Unknown unique proof scene"),
+        };
+        let i = self.filters.iter().position(|f| f.id == wanted)
+            .with_context(|| format!("Missing verified current unique filter {wanted}"))?;
+        ensure!(self.filters[i].roll == Some(min));
+        let row = self.tooltip.iter().position(|r| r.index == Some(i) && fixed.is_none_or(|s| r.text.contains(s)))
+            .context("Verified modifier missing on screen")?;
+        if !self.filters[i].enabled { self.toggle_tooltip(row, false); }
+        let q = self.current_query().map_err(anyhow::Error::msg)?;
+        ensure!(q["query"]["stats"][0]["filters"].as_array().is_some_and(|filters|
+            filters.iter().any(|f| f["id"] == wanted && f["value"]["min"].as_f64() == Some(min)
+                && f["value"].get("max").is_none())), "{q}");
+        ensure!(self.market.is_none());
+        println!("Verified current unique proof ({scene}): {q}");
+        self.verify_compact_geometry()
+    }
+
+    pub(super) unsafe fn verify_unique_browser_fallback(&mut self, scene: &str) -> anyhow::Result<()> {
+        use anyhow::{ensure,Context};
+        use market::UniqueIndex;
+        let index = market::unique_index(&self.item);
+        let fallback=GetDlgItem(self.root,NAME_BASE_TRADE);
+        let search=GetDlgItem(self.root,BCHECK);
+        let open=GetDlgItem(self.root,BOPEN);
+        let shown=|h|GetWindowLongW(h,GWL_STYLE) as u32 & WS_VISIBLE != 0;
+        ensure!(self.fixture);
+        if scene == "price-unique-untradeable" {
+            ensure!(index==UniqueIndex::Untradeable && !shown(fallback)
+                && IsWindowEnabled(search)==0 && IsWindowEnabled(open)==0);
+            ensure!(self.current_query().is_err() && self.unique_browser_link().is_err());
+            let attempts=self.fixture_attempts;
+            self.command(BCHECK,0);
+            ensure!(self.fixture_attempts==attempts && self.market.is_none());
+            return self.verify_compact_geometry();
+        }
+        let prior = if scene == "price-unique-new-exact-pair" {
+            ensure!(index==UniqueIndex::Unverified && !shown(open) && IsWindowEnabled(search)==0);
+            ensure!(self.current_query().is_err() && self.current_trade_link().is_err());
+            let attempts=self.fixture_attempts;
+            self.command(BCHECK,0);
+            ensure!(self.fixture_attempts==attempts);
+            None
+        } else {
+            ensure!(index==UniqueIndex::Indexed && shown(open));
+            let id="explicit.stat_2905515354";
+            let i=self.filters.iter().position(|f|f.id==id).context("Svalinn stat fixture unavailable")?;
+            let row=self.tooltip.iter().position(|r|r.index==Some(i)).context("Svalinn stat omitted")?;
+            if !self.filters[i].enabled { self.toggle_tooltip(row,false); }
+            ensure!(self.tooltip.iter().any(|r|r.index.is_none()&&r.text.contains("unverified property")));
+            ensure!(self.unique_index_note().is_some());
+            Some(self.current_query().map_err(anyhow::Error::msg)?)
+        };
+        ensure!(shown(fallback) && IsWindowEnabled(fallback)!=0);
+        SendMessageW(self.c.currency,CB_SETCURSEL,1,0);
+        SendMessageW(self.c.listed,CB_SETCURSEL,1,0);
+        let q = market::unique_browser_query(&self.item,self.listing_options()).map_err(anyhow::Error::msg)?;
+        let base=match scene {
+            "price-unique-runemastered-name-base"=>"Runemastered Crucible Tower Shield",
+            "price-unique-new-exact-pair"=>"Unverified Tower Shield",
+            _=>"Crucible Tower Shield",
+        };
+        ensure!(q["query"]["name"]=="Svalinn" && q["query"]["type"]==base);
+        ensure!(q["query"]["stats"][0]["filters"].as_array().is_some_and(Vec::is_empty));
+        ensure!(q["query"]["filters"]["trade_filters"]["filters"]["price"]["option"]=="divine"
+            && q["query"]["filters"]["trade_filters"]["filters"]["indexed"]["option"]=="1day");
+        let before_link=self.current_trade_link().ok();
+        let attempts=self.fixture_attempts;
+        let url=self.unique_browser_link().map_err(anyhow::Error::msg)?;
+        ensure!(url.starts_with("https://pathofexile2.com/trade/search/poe2/"));
+        self.command(NAME_BASE_TRADE,0); // Native command path, no ShellExecute in fixture.
+        ensure!(self.market.is_none() && self.fixture_attempts==attempts);
+        ensure!(window_text(self.c.status).contains("browser not opened"));
+        ensure!(before_link==self.current_trade_link().ok(), "Fallback changed the filtered browser link");
+        if let Some(prior)=prior {
+            let current=self.current_query().map_err(anyhow::Error::msg)?;
+            ensure!(prior["query"]["stats"]==current["query"]["stats"] && current["query"]["type"]==base);
+            ensure!(url!=self.current_trade_link().map_err(anyhow::Error::msg)?);
+        }
+        println!("Verified namesake-safe browser fallback ({scene}): {q}");
+        self.verify_compact_geometry()
+    }
+
+    pub(super) unsafe fn verify_penance_mods(&mut self) -> anyhow::Result<()> {
+        use anyhow::{ensure,Context};
+        ensure!(self.fixture && market::unique_index(&self.item)==market::UniqueIndex::Indexed);
+        let expected=[
+            ("explicit.stat_1509134228",Some(275.)),
+            ("explicit.stat_3759663284",Some(40.)),
+            ("explicit.stat_210067635",Some(-25.)),
+            ("explicit.stat_3379340589",Some(12.)),
+            ("explicit.stat_1482706356",None),
+            ("explicit.stat_2256799691",Some(1.)),
+        ];
+        for (id,roll) in expected {
+            let i=self.filters.iter().position(|f|f.id==id).with_context(|| format!("Missing Penance {id}"))?;
+            ensure!(self.filters[i].roll==roll, "Wrong Penance {id} roll {:?}", self.filters[i].roll);
+            let row=self.tooltip.iter().position(|l|l.index==Some(i)).context("Missing native row")?;
+            if !self.filters[i].enabled { self.toggle_tooltip(row,false); }
+        }
+        let q=self.current_query().map_err(anyhow::Error::msg)?;
+        let active=q["query"]["stats"][0]["filters"].as_array().context("No Penance query")?;
+        for (id,roll) in expected {
+            ensure!(active.iter().any(|f|f["id"]==id && f["value"]["min"].as_f64()==roll),"{q}");
+        }
+        ensure!(active.len()==expected.len() && !active.iter().any(|f|f["id"]=="explicit.stat_681332047"));
+        println!("Penance verified exact own-mod browser query: {q}");
+        self.verify_compact_geometry()
     }
 
     pub(super) unsafe fn verify_svalinn(&mut self) -> anyhow::Result<()> {
@@ -2443,8 +2889,7 @@ impl App {
             Ok(r)
         };
         let before = bounds(1)?;
-        let query_before = self.current_query().map_err(anyhow::Error::msg)?;
-        let trade_before = self.current_trade_link();
+        let trade_before = self.current_trade_link().map_err(anyhow::Error::msg)?;
         // Click an actual row (including its eye) through the production
         // subclass, without generating input on the user's desktop.
         let click = |i| -> anyhow::Result<()> {
@@ -2463,8 +2908,7 @@ impl App {
         let trade = GetDlgItem(self.root, BOPEN);
         anyhow::ensure!(GetWindowLongW(trade, GWL_STYLE) as u32 & WS_VISIBLE != 0
             && IsWindowEnabled(trade) != 0
-            && query_before == self.current_query().map_err(anyhow::Error::msg)?
-            && trade_before == self.current_trade_link(),
+            && trade_before == self.current_trade_link().map_err(anyhow::Error::msg)?,
             "Listing detail lost or changed the official trade link");
         for _ in 0..3 {
             SendMessageW(
@@ -2651,7 +3095,7 @@ unsafe extern "system" fn offer_click(
     DefSubclassProc(h, msg, wp, lp)
 }
 
-pub(super) const ORO_SAMPLE: &str = "Item Class: Two Hand Swords\nRarity: Unique\nDemo Carver\nTwilight Longsword\n--------\nFire Damage: 259-357\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.46\n--------\nRequires Level: 54\nRune Sockets: 1\nItem Level: 79\n--------\nGrants Skill: Level 18 Flame Step\nBejewelled\n--------\nNo Physical Damage\nAdds 259 to 357 Fire Damage\n17% increased Attack Speed\nHits with this Weapon always Ignite targets that are on Full Life\nGain 12% of Damage as Extra Fire Damage per Flame Stack\nGain 1 Frenzy Charge every 1 second while at maximum Flame Stack\nNot enhanced\nModifiable";
+pub(super) const ORO_SAMPLE: &str = "Item Class: Two Hand Swords\nRarity: Unique\nOro's Sacrifice\nTwilight Longsword\n--------\nFire Damage: 259-357\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.46\n--------\nRequires Level: 54\nRune Sockets: 1\nItem Level: 79\n--------\nGrants Skill: Level 18 Infernal Step\nBejewelled\n--------\nNo Physical Damage\nAdds 259 to 357 Fire Damage\n17% increased Attack Speed\nHits with this Weapon always Ignite targets that are on Full Life\nGain 12% of Damage as Extra Fire Damage per Sacrificial Flame\nGain 1 Frenzy Charge every 1 second while at maximum Sacrificial Flame\nNot Cultivated Vaal Unique\nModifiable";
 
 impl App {
     pub(super) unsafe fn unidentified_diamond_fixture(&mut self) -> anyhow::Result<()> {
@@ -2681,8 +3125,9 @@ impl App {
         };
         let flat = visible_mod("Adds 259 to 357 Fire Damage")
             .ok_or_else(|| anyhow::anyhow!("Flat fire not filterable"))?;
-        let asp = visible_mod("17% increased Attack Speed")
-            .ok_or_else(|| anyhow::anyhow!("Attack speed not filterable"))?;
+        let asp = self.tooltip.iter().position(|m|m.index.is_some_and(|i|
+            self.filters[i].id=="explicit.stat_210067635" && self.filters[i].roll==Some(17.)))
+            .ok_or_else(|| anyhow::anyhow!("Local attack speed not filterable"))?;
         let (fi, ai) = (
             self.tooltip[flat].index.unwrap(),
             self.tooltip[asp].index.unwrap(),
@@ -2726,7 +3171,7 @@ impl App {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|v| v["id"] == "explicit.demo_firedps")
+                .find(|v| v["id"] == "explicit.stat_709508406")
                 .map(|v| v["value"].clone())
         };
         let e = stat(&exact).ok_or_else(|| anyhow::anyhow!("Expected exact fire affix"))?;
@@ -2749,7 +3194,7 @@ impl App {
         anyhow::ensure!(
             edited["query"]["stats"][0]["filters"]
                 .as_array()
-                .is_some_and(|f| f.iter().any(|v| v["id"] == "explicit.demo_asp"
+                .is_some_and(|f| f.iter().any(|v| v["id"] == "explicit.stat_210067635"
                     && v["value"]["min"].as_f64() == Some(15.9)
                     && v["value"]["max"].as_f64() == Some(18.0)))
         );
@@ -2798,7 +3243,7 @@ impl App {
             let mut items = Vec::new();
             for i in 0..8 {
                 items.push(market::Listing {
-                    name: "Demo Carver · Twilight Longsword".into(),
+                    name: "Oro's Sacrifice · Twilight Longsword".into(),
                     price: 20.0 + i as f64 * 1.5,
                     currency: "exalted".into(),
                     required_level: Some(54),
@@ -2815,9 +3260,9 @@ impl App {
                         "Requires Level: 54".into(),
                         "Fire Damage: 267–375".into(),
                         "Attacks per Second: 1.51".into(),
-                        "Grants Skill: Level 18 Flame Step".into(),
+                        "Grants Skill: Level 18 Infernal Step".into(),
                         "Hits with this Weapon always Ignite targets that are on Full Life".into(),
-                        "Gain 12% of Damage as Extra Fire Damage per Flame Stack".into(),
+                        "Gain 12% of Damage as Extra Fire Damage per Sacrificial Flame".into(),
                     ],
                 });
             }
@@ -2859,7 +3304,9 @@ pub(super) unsafe fn prove_mod_wheel(root: HWND, rare: bool) -> anyhow::Result<(
                 );
                 ensure!(r.top >= 0 && r.bottom <= height);
                 ensure!(!a.tooltip[i].text.is_empty() && (a.tooltip[i].index.is_some()
-                    || a.tooltip[i].text.ends_with(" · Not searchable")));
+                    || [" · Not searchable"," · No verified trade stat"," · Ambiguous trade stat"," · Item class needed",
+                        " · Unverified local/global stat"," · Duplicate trade ID"," · Unknown modifier source"]
+                        .iter().any(|r|a.tooltip[i].text.ends_with(*r))));
 
             }
             a.verify_compact_geometry()

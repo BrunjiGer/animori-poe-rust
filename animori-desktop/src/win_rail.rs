@@ -134,6 +134,7 @@ impl App {
         }
         *val = next;
         f.enabled = true;
+        let replaced = self.note_manual_filter(binding.filter);
         BINDINGS.with(|cells| {
             for i in [n & !1, n | 1] {
                 let mut models = cells.borrow_mut();
@@ -145,6 +146,7 @@ impl App {
         });
         self.update_filter_count();
         self.invalidate();
+        if replaced { show(self.c.no_offers,"Your explicit Life filter replaces the preset Total Life."); }
     }
 }
 

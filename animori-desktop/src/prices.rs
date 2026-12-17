@@ -1,6 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+pub const LINEAGE_FEED: &str = "LineageSupportGems";
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Book {
@@ -163,6 +165,10 @@ pub struct Feed {
     pub checked_at: Option<DateTime<Utc>>,
     pub etag: Option<String>,
     pub index: HashMap<String, (String, f64)>,
+    // Only Lineage uses raw provider units. Keep this feed out of the
+    // aggregate Chaos-valued map used by the ledger and other price checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    primary_currency: Option<String>,
 }
 pub struct Quote<'a> {
     pub name: &'a str,
@@ -212,8 +218,9 @@ impl Book {
         let k = key(name);
         let row = self
             .feeds
-            .values()
-            .filter_map(|f| Some((f.index.get(&k)?, age(now, f.checked_at?)?)))
+            .iter()
+            .filter(|(name, _)| name.as_str() != LINEAGE_FEED)
+            .filter_map(|(_, f)| Some((f.index.get(&k)?, age(now, f.checked_at?)?)))
             .min_by_key(|((name, _), mins)| (*mins, name.as_str()))
             .or_else(|| {
                 // A .5 aggregate stays usable until specifically replaced, but
@@ -223,7 +230,7 @@ impl Book {
                     age(
                         now,
                         self.legacy_at.or_else(|| {
-                            self.feeds.is_empty().then_some(self.source_at).flatten()
+                            self.feeds.keys().all(|f| f == LINEAGE_FEED).then_some(self.source_at).flatten()
                         })?,
                     )?,
                 ))
@@ -235,6 +242,80 @@ impl Book {
             fresh: row.1 < 90,
         })
     }
+    /// Read only the named exchange table for the exact selected league.
+    /// No fallback into another category, locale, league or older aggregate.
+    pub fn lineage_quote(
+        &self,
+        name: &str,
+        league: &str,
+        now: DateTime<Utc>,
+    ) -> Option<(String, i64)> {
+        if self.league != league { return None; }
+        let feed = self.feeds.get(LINEAGE_FEED)?;
+        let age = age(now, feed.checked_at?)?;
+        if age >= 90 { return None; }
+        let (_, value) = feed.index.get(&lineage_key(name))?;
+        if !value.is_finite() || *value <= 0.0 { return None; }
+        let unit = primary_unit(feed.primary_currency.as_deref()?)?;
+        let value = if *value >= 0.01 { format!("{value:.2}") }
+            else if *value >= 0.0001 { format!("{value:.4}") }
+            else { "<0.0001".to_owned() };
+        Some((format!("{value} {unit}"), age))
+    }
+}
+
+fn primary_unit(currency: &str) -> Option<&'static str> {
+    match currency {
+        "chaos" => Some("c"),
+        "divine" => Some("div"),
+        "exalted" => Some("ex"),
+        _ => None,
+    }
+}
+
+fn lineage_key(name: &str) -> String {
+    // Treat the two typographical apostrophe forms as the same character.
+    // Preserve accents, ordinals, other punctuation and every word.
+    key(&name.replace('’', "'"))
+}
+
+fn lineage_overview(response: &Value, etag: Option<String>, now: DateTime<Utc>) -> Result<Feed, String> {
+    let primary = response["core"]["primary"].as_str()
+        .filter(|p| primary_unit(p).is_some())
+        .ok_or("Lineage reference currency unavailable")?;
+    let items = response["items"].as_array().ok_or("Malformed Lineage item metadata")?;
+    let lines = response["lines"].as_array().ok_or("Malformed Lineage prices")?;
+    let mut metadata = HashMap::new();
+    let mut names = HashSet::new();
+    let mut ambiguous_names = HashSet::new();
+    let mut ambiguous_ids = HashSet::new();
+    for row in items {
+        let Some((id, name)) = row["id"].as_str().zip(row["name"].as_str()) else { continue; };
+        if id.is_empty() || name.trim().is_empty() { continue; }
+        let k = lineage_key(name);
+        if !names.insert(k.clone()) { ambiguous_names.insert(k); }
+        if metadata.insert(id, name).is_some() { ambiguous_ids.insert(id); }
+    }
+    let mut seen = HashSet::new();
+    let mut index = HashMap::new();
+    for row in lines {
+        let Some(id) = row["id"].as_str() else { continue; };
+        let Some(name) = metadata.get(id) else { continue; };
+        let k = lineage_key(name);
+        if ambiguous_names.contains(&k) || ambiguous_ids.contains(id) { continue; }
+        if !seen.insert(id) {
+            // Do not choose from contradictory or repeated source rows.
+            index.remove(&k);
+            continue;
+        }
+        if let Some(v) = row["primaryValue"].as_f64().filter(|v| v.is_finite() && *v > 0.0) {
+            index.insert(k, ((*name).into(), v));
+        }
+    }
+    if index.is_empty() { return Err("No usable Lineage quotes".into()); }
+    Ok(Feed {
+        checked_at: Some(now), etag, index, primary_currency: Some(primary.into()),
+    })
 }
 pub const UNIQUE_FEEDS: &[&str] = &[
     "UniqueArmours", "UniqueAccessories", "UniqueWeapons", "UniqueJewels",
@@ -284,7 +365,7 @@ impl Book {
     }
 }
 
-fn apply_feed(
+pub(crate) fn apply_feed(
     book: &mut Book,
     feed: &'static str,
     status: u16,
@@ -297,11 +378,15 @@ fn apply_feed(
             .feeds
             .get_mut(feed)
             .filter(|f| f.etag.is_some() && !f.index.is_empty())
+            .filter(|f| feed != LINEAGE_FEED || f.primary_currency.as_deref().and_then(primary_unit).is_some())
             .ok_or("304 without usable cached feed")?;
         cached.checked_at = Some(now);
         if let Some(tag) = etag {
             cached.etag = Some(tag);
         }
+    } else if feed == LINEAGE_FEED {
+        let incoming = lineage_overview(data.ok_or("No document")?, etag, now)?;
+        book.feeds.insert(feed.into(), incoming);
     } else {
         let mut incoming = Book::default();
         let data = data.ok_or("No document")?;
@@ -316,7 +401,7 @@ fn apply_feed(
         if incoming.index.is_empty() {
             return Err("No usable quotes in feed".into());
         }
-        if book.feeds.is_empty() {
+        if book.feeds.keys().all(|f| f == LINEAGE_FEED) {
             book.legacy_at = book.source_at;
         }
         if let Some(old) = book.feeds.get(feed) {
@@ -338,15 +423,16 @@ fn apply_feed(
                 checked_at: Some(now),
                 etag,
                 index: incoming.index,
+                primary_currency: None,
             },
         );
         let mut feeds: Vec<_> = book.feeds.iter().collect();
         feeds.sort_by_key(|(name, _)| *name);
-        for (_, f) in feeds {
-            book.index.extend(f.index.clone());
+        for (name, f) in feeds {
+            if name != LINEAGE_FEED { book.index.extend(f.index.clone()); }
         }
     }
-    book.source_at = Some(now);
+    if feed != LINEAGE_FEED { book.source_at = Some(now); }
     Ok(())
 }
 fn retry_after(s: Option<&str>, now: DateTime<Utc>) -> u64 {
@@ -510,6 +596,93 @@ pub fn refresh(league: &str, previous: &Book, feeds: &[&'static str]) -> Refresh
 #[cfg(test)]
 mod feed_tests {
     use super::*;
+    use serde_json::json;
+
+    pub(super) fn lineage_fixture() -> Value {
+        json!({
+            "core":{"primary":"divine","rates":{"chaos":27.36}},
+            "items":[
+                {"id":"doedres-undoing","name":"Doedre's Undoing"},
+                {"id":"mórrigans-insight","name":"Mórrigan's Insight"},
+                {"id":"a","name":"Conflicted Name"},
+                {"id":"b","name":"conflicted name"},
+                {"id":"c","name":"Repeated Price"},
+                {"id":"d","name":"Zero Offer"},
+                {"id":"e","name":"Low Price"}
+            ],
+            "lines":[
+                {"id":"doedres-undoing","primaryValue":2.64},
+                {"id":"mórrigans-insight","primaryValue":9.8},
+                {"id":"a","primaryValue":1},
+                {"id":"b","primaryValue":2},
+                {"id":"c","primaryValue":3},
+                {"id":"c","primaryValue":4},
+                {"id":"d","primaryValue":0},
+                {"id":"e","primaryValue":0.002}
+            ]
+        })
+    }
+
+    #[test]
+    fn lineage_quotes_are_exact_fresh_and_only_same_league_and_feed() {
+        let now = Utc::now();
+        let mut b = Book {
+            league: "Current".into(),
+            source_at: Some(now - chrono::Duration::minutes(79)),
+            index: HashMap::from([("legacy orb".to_owned(), ("Legacy Orb".to_owned(), 18.0))]),
+            chaos_per_divine: 65.0, // intentionally not the Lineage rate
+            ..Book::default()
+        };
+        let initial_at = b.source_at;
+        apply_feed(&mut b, LINEAGE_FEED, 200, Some("lineage-etag".into()), Some(&lineage_fixture()), now).unwrap();
+        let quote = |s: &str| b.lineage_quote(s, "Current", now).map(|p| p.0);
+        assert_eq!(quote(" Doedre’s  Undoing ").as_deref(), Some("2.64 div"));
+        assert_eq!(quote("Mórrigan's Insight").as_deref(), Some("9.80 div"));
+        assert_eq!(quote("Low Price").as_deref(), Some("0.0020 div"));
+        for unsafe_match in ["Undoing", "Doedre's Tenure", "Morrigan's Insight", "Conflicted Name", "Repeated Price", "Zero Offer", "Legacy Orb"] {
+            assert_eq!(quote(unsafe_match), None, "must not misquote {unsafe_match}");
+        }
+        assert_eq!(b.source_at, initial_at);
+        assert_eq!(b.chaos_per_divine, 65.0);
+        assert!(b.quote("Doedre's Undoing", now).is_none());
+        assert_eq!(b.quote("Legacy Orb", now).unwrap().age_minutes, 79);
+        assert!(b.lineage_quote("Doedre's Undoing", "Hardcore", now).is_none());
+        assert!(b.lineage_quote("Doedre's Undoing", "Current", now + chrono::Duration::minutes(90)).is_none());
+        assert!(b.missing("Current", &[LINEAGE_FEED], now).is_empty());
+        assert_eq!(b.missing("Hardcore", &[LINEAGE_FEED], now), vec![LINEAGE_FEED]);
+        assert_eq!(b.missing("Current", &["Currency"], now), vec!["Currency"]);
+
+        let unrelated = json!({"core":{"primary":"chaos","rates":{}},"items":[{"id":"other","name":"Doedre's Undoing"}],"lines":[{"id":"other","primaryValue":11}]});
+        apply_feed(&mut b, "Currency", 200, None, Some(&unrelated), now).unwrap();
+        assert_eq!(b.quote("Doedre's Undoing", now).unwrap().value, 11.0);
+        assert_eq!(b.lineage_quote("Doedre's Undoing", "Current", now).unwrap().0, "2.64 div");
+
+        assert!(apply_feed(&mut b, LINEAGE_FEED, 200, None, Some(&json!({"core":{"primary":"bogus"}})), now).is_err());
+        let next = now + chrono::Duration::minutes(120);
+        apply_feed(&mut b, LINEAGE_FEED, 304, None, None, next).unwrap();
+        let b: Book = serde_json::from_value(serde_json::to_value(b).unwrap()).unwrap();
+        assert_eq!(b.lineage_quote("Doedre's Undoing", "Current", next), Some(("2.64 div".into(), 0)));
+        assert_eq!(b.source_at, Some(now));
+    }
+
+    /// Deliberate one-request, anonymous acceptance check of the documented
+    /// poe.ninja endpoint. Never runs with the offline workspace suite.
+    #[test]
+    #[ignore = "requires the public poe.ninja economy API"]
+    fn documented_lineage_live_read_acceptance() {
+        let league = "Conquerors of Wraeclast";
+        let refreshed = refresh(league, &Book::default(), &[LINEAGE_FEED]);
+        assert!(refreshed.failures.is_empty(), "{:?}", refreshed.failures);
+        assert_eq!(refreshed.updated, 1);
+        assert!(refreshed.book.index.is_empty(), "Lineage must not mutate Chaos-valued data");
+        let now = Utc::now();
+        let matched: Vec<_> = ["Doedre's Undoing", "Mórrigan's Insight"].into_iter()
+            .filter_map(|s| refreshed.book.lineage_quote(s, league, now).map(|(v, _)| (s, v)))
+            .collect();
+        assert_eq!(matched.len(), 2, "{matched:?}");
+        println!("{} exact Lineage quotes from documented feed; examples: {matched:?}",
+            refreshed.book.feeds[LINEAGE_FEED].index.len());
+    }
     #[test]
     fn a_partial_refresh_does_not_promote_another_feeds_or_legacy_age() {
         let now = Utc::now();

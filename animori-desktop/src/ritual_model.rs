@@ -43,7 +43,7 @@ struct Model(BTreeMap<(usize, usize), Vec<Template>>);
 static MODEL: OnceLock<Option<Model>> = OnceLock::new();
 
 fn read_model() -> io::Result<Model> {
-    let file = File::open(root().ok_or_else(|| io::Error::other("no local recognition data"))?.join("ritual-model.amr.gz"))?;
+    let file = File::open(root().join("ritual-model.amr.gz"))?;
     let mut read = GzDecoder::new(file).take(64_000_000);
     let mut hdr = [0u8; 8];
     read.read_exact(&mut hdr)?;
@@ -300,7 +300,10 @@ pub fn classify(s: &Shot, grid: crate::ritual::geometry::Grid) -> Option<Vec<Cel
                         .find(|(_, r)| r.n != best.n)
                         .map(|(v, _)| *v)
                         .unwrap_or(0.0);
-                let name = (margin >= 0.045 && confidence >= 0.45).then(|| best.n.clone());
+                // A shared icon cannot certify one name, even when another trained
+                // example was excluded by the confidence cut above.
+                let shared_art = refs.iter().any(|r| r.art == best.art && r.n != best.n);
+                let name = (!shared_art && margin >= 0.045 && confidence >= 0.45).then(|| best.n.clone());
                 proposed.push(Proposal {
                     cell: Cell {
                         name,

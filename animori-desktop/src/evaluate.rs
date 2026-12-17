@@ -99,7 +99,6 @@ impl Profile {
                 id.split_once('.').map(|x| x.1),
                 Some("stat_2905515354" | "stat_3694078435")
             )
-            || (label.starts_with("you take ") && label.contains("of damage from blocked hits"))
             || label.contains("fewer enemies to be surrounded")
             || label.contains("increased tribute")
             || label.contains("reduced movement speed penalty from using skills while moving");

@@ -591,3 +591,20 @@ unsafe fn paint_art(
     }
     RestoreDC(dc, saved);
 }
+
+pub(crate) unsafe fn tools_banner(dc:HDC,scale:f64,caption:&str,num:i32){
+ let c=Canvas{dc,sx:scale as f32,sy:scale as f32};
+ let old=SaveDC(dc);
+ c.rect(0,48,1010,125,NIGHT);
+ let shape=&[(14,61),(592,50),(843,61),(915,112),(158,118),(8,103)];
+ c.poly(shape,0x981721);
+ c.dash(shape);
+ c.poly(&[(178,50),(635,65),(574,107),(29,114)],CRIMSON);
+ c.poly(&[(593,54),(816,58),(755,108),(542,114),(632,84)],0x1e1516);
+ c.poly(&[(33,63),(407,55),(434,98),(26,111)],PAPER);
+ c.label(51,62,caption,31,INK,true,12);
+ c.label(630,69,"ANIMORI POE",21,PAPER,true,-18);
+ c.label(802,68,&format!("/ 0{num}"),25,PAPER,true,0);
+ c.brand(949,84,36);
+ RestoreDC(dc,old);
+}

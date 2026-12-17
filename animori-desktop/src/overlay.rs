@@ -95,6 +95,9 @@ pub unsafe fn refresh(game: HWND, frame: Frame, labels: Vec<Label>, header: Head
             return None;
         }
         s.labels = labels;
+        if !header.caption.contains("Loading prices") && s.header.as_ref().is_some_and(|h|h.caption.contains("Loading prices")){
+            s.expires=Instant::now()+Duration::from_secs(5);
+        }
         s.header = Some(header);
         Some(s.hwnd)
     });
@@ -469,8 +472,12 @@ pub unsafe fn present_scene(
             game,
             frame,
             labels,
+            // A cold multi-category request can take longer than five seconds.
+            // Never revive a popup after input, losing focus or a geometry change.
+            expires: Instant::now()+if header.as_ref().is_some_and(|h|h.caption.contains("Loading prices")) {
+                Duration::from_secs(18)
+            } else {Duration::from_secs(5)},
             header,
-            expires: Instant::now() + Duration::from_secs(5),
             font,
             scale,
         })

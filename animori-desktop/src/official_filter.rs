@@ -1,29 +1,45 @@
-use crate::public_release::{REPO, bounded, cdn, hash, http};
+use animori_filter::sha256 as hash;
 use anyhow::{Context, Result, ensure};
+use reqwest::{Url, blocking::Client, redirect::Policy};
+use std::time::Duration;
+pub(crate) const REPO: &str = "BrunjiGer/animori-poe-rust";
 use flate2::read::GzDecoder;
 use reqwest::header::LOCATION;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    io::{Read, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
-const PREFIX: &str = "animori-sound-pack-v";
-const ASSET: &str = "Animori-Sound-Pack.json.gz";
+pub(crate) const PREFIX: &str = "animori-sound-pack-v";
+pub(crate) const ASSET: &str = "Animori-Sound-Pack.json.gz";
 pub(crate) const FILE: &str = "Animori Sound Pack - Official.filter";
 const SOUND_ROOT: &str = "AnimoriOfficialSounds";
 const MARK: &str = "# Animori official release v";
-const MAX_DOWNLOAD: usize = 20 * 1024 * 1024;
-const MAX_EXPANDED: usize = 72 * 1024 * 1024;
+pub(crate) const MAX_DOWNLOAD: usize = 20 * 1024 * 1024;
+pub(crate) const MAX_EXPANDED: usize = 72 * 1024 * 1024;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Bundle {
-    filter: String,
-    sounds: BTreeMap<String, Vec<u8>>,
+pub(crate) struct Bundle {
+    pub(crate) filter: String,
+    pub(crate) sounds: BTreeMap<String, Vec<u8>>,
+}
+impl Bundle {
+    pub(crate) fn from_gzip(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            (1..=MAX_DOWNLOAD).contains(&bytes.len()),
+            "Invalid compressed pack size."
+        );
+        Ok(serde_json::from_slice(&bounded(
+            GzDecoder::new(bytes),
+            MAX_EXPANDED,
+        )?)?)
+    }
+
 }
 #[derive(Deserialize)]
 struct Release {
@@ -31,6 +47,8 @@ struct Release {
     html_url: String,
     draft: bool,
     immutable: bool,
+    #[serde(default)]
+    published_at: Option<chrono::DateTime<chrono::Utc>>,
     assets: Vec<Asset>,
 }
 #[derive(Deserialize)]
@@ -170,6 +188,10 @@ fn prepare(b: Bundle, version: u32) -> Result<(String, BTreeMap<String, Vec<u8>>
     );
     Ok((filter, sounds))
 }
+pub(crate) fn test_install_public_fixture(root: &Path, version: u32, b: Bundle) -> Result<PathBuf> {
+    install(root, version, b)
+}
+
 fn install(root: &Path, version: u32, b: Bundle) -> Result<PathBuf> {
     let (filter, sounds) = prepare(b, version)?;
     plain(root, true)?;
@@ -257,8 +279,26 @@ fn plain(p: &Path, dir: bool) -> Result<()> {
     );
     Ok(())
 }
+pub(crate) struct PublishedPack {
+    pub(crate) version: u32,
+    pub(crate) published_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) digest: String,
+}
+
 pub fn fetch_install(root: &Path) -> Result<(u32, PathBuf)> {
+    let pack = current_public_pack()?
+        .context("No official filter pack has been published on GitHub yet.")?;
+    Ok((
+        pack.version,
+        install(root, pack.version, Bundle::from_gzip(&pack.bytes)?)?,
+    ))
+}
+
+pub(crate) fn current_public_pack() -> Result<Option<PublishedPack>> {
     let client = http()?;
+    // Keep the same numeric independent release channel used by existing
+    // readers. One bounded anonymous list request; no account/session.
     let r = client
         .get(format!(
             "https://api.github.com/repos/{REPO}/releases?per_page=50"
@@ -273,12 +313,22 @@ pub fn fetch_install(root: &Path) -> Result<(u32, PathBuf)> {
         r.status().as_u16()
     );
     let releases: Vec<Release> = serde_json::from_slice(&bounded(r, 2 * 1024 * 1024)?)?;
-    let (v, r) = releases
+    let Some((v, release)) = releases
         .into_iter()
         .filter(|r| !r.draft)
         .filter_map(|r| Some((ver(r.tag_name.strip_prefix(PREFIX)?)?, r)))
         .max_by_key(|(v, _)| *v)
-        .context("No official filter pack has been published on GitHub yet.")?;
+    else {
+        return Ok(None);
+    };
+    read_release(&client, v, release).map(Some)
+}
+
+fn read_release(client: &Client, v: u32, r: Release) -> Result<PublishedPack> {
+    ensure!(
+        !r.draft && r.tag_name == format!("{PREFIX}{v}"),
+        "Unexpected official filter release."
+    );
     let url = format!(
         "https://github.com/{REPO}/releases/download/{}/{ASSET}",
         r.tag_name
@@ -327,11 +377,14 @@ pub fn fetch_install(root: &Path) -> Result<(u32, PathBuf)> {
         bytes.len() == a.size && hash(&bytes) == digest,
         "Official pack checksum did not match."
     );
-    let b: Bundle =
-        serde_json::from_slice(&bounded(GzDecoder::new(bytes.as_slice()), MAX_EXPANDED)?)?;
-    Ok((v, install(root, v, b)?))
+    Ok(PublishedPack {
+        version: v,
+        published_at: r.published_at,
+        bytes,
+        digest: digest.into(),
+    })
 }
-/// Verifies the ordinary, unauthenticated GUI's exact download and local edit paths.
+/// Same reader as the Download button. Never targets the game's Documents folder.
 pub fn public_health() -> Result<(), String> {
     (|| -> Result<()> {
         let target = tempfile::tempdir()?;
@@ -346,10 +399,10 @@ pub fn public_health() -> Result<(), String> {
         let before = input.tiers();
         let ids = before.iter().map(|t| t.id.as_str()).collect::<Vec<_>>();
         if version == 1 {
-            ensure!(sounds == 13 && before.len() == 27, "Unexpected official v1 audio or tier count.");
+            ensure!(sounds == 13 && before.len() == 27 && ids.contains(&"currency e"), "Unexpected official v1 audio or tier count.");
         }
         for required in ["currency s", "currency a", "currency b", "currency c", "currency d",
-            "currency e", "unique t1", "unique t2", "unique t3", "omens b", "emotions b",
+            "unique t1", "unique t2", "unique t3", "omens b", "emotions b",
             "catalysts b", "essences b"] {
             ensure!(ids.contains(&required), "Public pack did not yield {required}.");
         }
@@ -388,76 +441,16 @@ pub fn public_health() -> Result<(), String> {
     })().map_err(|e|e.to_string())
 }
 
-pub fn build_pack(
-    filter: &Path,
-    approved_sounds: &Path,
-    notice: &Path,
-    output: &Path,
-) -> Result<usize> {
-    let raw = String::from_utf8(bounded(fs::File::open(filter)?, 2 * 1024 * 1024)?)?;
-    let notice = String::from_utf8(bounded(fs::File::open(notice)?, 64 * 1024)?)?;
-    ensure!(
-        !notice.trim().is_empty(),
-        "Supply the filter and audio attribution/notice."
-    );
-    let mut sounds = BTreeMap::new();
-    for line in raw.lines() {
-        let trim = line.trim_start();
-        let Some((cmd, rest)) = trim.split_once(char::is_whitespace) else {
-            continue;
-        };
-        if !matches!(cmd, "CustomAlertSound" | "CustomAlertSoundOptional") {
-            continue;
-        }
-        let rest = rest.trim_start();
-        if rest
-            .split_whitespace()
-            .next()
-            .is_some_and(|x| x.eq_ignore_ascii_case("None"))
-        {
-            continue;
-        }
-        let name = rest
-            .strip_prefix('"')
-            .and_then(|s| s.split_once('"'))
-            .map(|(n, _)| n)
-            .context("Expected a quoted MP3 name.")?;
-        ensure!(safe_name(name), "Unsupported sound path.");
-        let canonical = name.to_ascii_lowercase();
-        if !sounds.contains_key(&canonical) {
-            let p = approved_sounds.join(name);
-            plain(&p, false).with_context(|| format!("Missing approved MP3: {name}"))?;
-            sounds.insert(canonical, bounded(fs::File::open(&p)?, 4 * 1024 * 1024)?);
-        }
-    }
-    let comments = notice
-        .lines()
-        .map(|l| format!("# {l}\n"))
-        .collect::<String>();
-    let b = Bundle {
-        filter: format!("{comments}\n{}", raw.trim_start_matches('\u{feff}')),
-        sounds,
-    };
-    // Validate the same payload the desktop uses. Avoid writing any partially packaged file.
-    let encoded = serde_json::to_vec(&b)?;
-    ensure!(encoded.len() <= MAX_EXPANDED, "Bundle too large.");
-    let count = b.sounds.len();
-    prepare(b, 1)?;
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(&encoded)?;
-    let bytes = encoder.finish()?;
-    ensure!(bytes.len() <= MAX_DOWNLOAD, "Compressed bundle too large.");
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut t = tempfile::NamedTempFile::new_in(parent)?;
-    t.write_all(&bytes)?;
-    t.as_file().sync_all()?;
-    t.persist_noclobber(output)?;
-    Ok(count)
+pub fn download_check() -> Result<()> {
+    let sandbox=tempfile::Builder::new().prefix("animori-pack-proof-").tempdir()?;
+    let (version,path)=fetch_install(sandbox.path())?;
+    ensure!(path.starts_with(sandbox.path()) && path.is_file(),"Missing filter");
+    let content=fs::read_to_string(&path)?;
+    let count=fs::read_dir(sandbox.path().join(SOUND_ROOT).join(format!("v{version}")))?.count();
+    ensure!(count>0 && content.contains(MARK), "Missing sound files or version marker");
+    println!("Official Sound Pack v{version}, installed in temporary sandbox, filter {} bytes, audio directory entries {count}, sha256 {}",content.len(),hash(content.as_bytes()));
+    Ok(())
 }
-
 pub fn fixture_install(root: &Path) -> Result<(u32, PathBuf)> {
     fixture_version(root, 1)
 }
@@ -468,7 +461,9 @@ pub fn fixture_version(root: &Path, version: u32) -> Result<(u32, PathBuf)> {
         sounds: BTreeMap::from([("Demo.mp3".into(), b"ID3synthetic".to_vec())]),
     };
     if version == 2 {
-        pack.filter.push_str("Show # tier: A\n  BaseType \"Exalted Orb\"\n  CustomAlertSound \"Demo.mp3\" 70\n");
+        pack.filter.push_str(
+            "Show # tier: A\n  BaseType \"Exalted Orb\"\n  CustomAlertSound \"Demo.mp3\" 70\n",
+        );
     }
     Ok((version, install(root, version, pack)?))
 }
@@ -522,4 +517,107 @@ mod tests {
         assert!(install(d.path(), 1, pack("DivineOrb.mp3")).is_err());
         assert_eq!(fs::read_to_string(d.path().join(FILE)).unwrap(), "Show\n");
     }
+}
+
+fn cdn(s: &str) -> Result<Url> {
+    let u = Url::parse(s).context("Invalid GitHub download redirect.")?;
+    ensure!(
+        u.scheme() == "https"
+            && u.port().is_none()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.fragment().is_none()
+            && matches!(
+                u.host_str(),
+                Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+            ),
+        "Untrusted download redirect. Nothing was installed."
+    );
+    Ok(u)
+}
+fn http() -> Result<Client> {
+    Ok(Client::builder()
+        .https_only(true)
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(25))
+        .connect_timeout(Duration::from_secs(7))
+        .user_agent("AnimoriPoe-Official-Filter/1.9")
+        .build()?)
+}
+fn bounded(mut data: impl std::io::Read, max: usize) -> Result<Vec<u8>> {
+    let mut b = Vec::new();
+    data.by_ref().take((max + 1) as u64).read_to_end(&mut b)?;
+    ensure!(b.len() <= max, "Response exceeds the expected size.");
+    Ok(b)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the approved v1 and candidate v2 Sound Pack files"]
+fn approved_pack_upgrade() -> Result<()> {
+    use crate::filter_workspace::Input;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let read = |var: &str| -> Result<Bundle> {
+        let bytes = fs::read(std::env::var_os(var).context("Missing pack fixture")?)?;
+        ensure!(bytes.len()<=MAX_DOWNLOAD, "Large archive");
+        let data=bounded(GzDecoder::new(bytes.as_slice()), MAX_EXPANDED)?;
+        Ok(serde_json::from_slice(&data)?)
+    };
+    let first = || read("ANIMORI_TEST_PACK_FIRST");
+    let next = || read("ANIMORI_TEST_PACK_NEXT");
+    let sounds=first()?.sounds;
+    ensure!(sounds.len()==13 && sounds==next()?.sounds, "Sound payload differs");
+    let old = install(root,1,first()?)?;
+    let names = |file:&Path| -> Result<BTreeSet<String>> {
+        Ok(Input::local(file)?.tiers().into_iter().map(|t| t.id).collect())
+    };
+    let original=names(&old)?;
+    let profile=tempfile::tempdir()?;
+    let sample=profile.path().join("currency-b.wav");
+    fs::write(&sample,b"RIFF\x26\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x02\x00\x00\x00\x00\x00")?;
+    let mut work=crate::filter_workspace::Workspace::open(profile.path())?;
+    let first_input=Input::local(&old)?;
+    work.remember_source(&first_input)?;
+    work.select_tier_sound(&first_input,"currency b",&sample)?;
+    let chosen=work.tier_sound("currency b").context("v1 choice missing")?.to_owned();
+    let managed=work.install(&first_input,root)?;
+    let previous_copy=fs::read(&managed)?;
+    let path=install(root,2,next()?)?;
+    ensure!(fs::read(&managed)?==previous_copy);
+    let upgraded=Input::local(&path)?;
+    work.remember_source(&upgraded)?;
+    ensure!(work.tier_sound("currency b")==Some(chosen.as_str()));
+    work.install(&upgraded,root)?;
+    ensure!(Input::local(&managed)?.tiers().iter().any(|t|t.id=="currency b" && t.sounds.iter().any(|s|s.ends_with(".wav"))));
+    work.reset_tier_sound("currency b")?;
+    work.install(&upgraded,root)?;
+    ensure!(Input::local(&managed)?.tiers().iter().all(|t|t.sounds.iter().all(|s|!s.ends_with(".wav"))));
+
+    let updated=names(&path)?;
+    let filter=fs::read_to_string(&path)?;
+    let count=filter.lines().filter(|l| matches!(l.split_whitespace().next(),Some("Show"|"Hide"|"Minimal"))).count();
+    ensure!(path==old && count==552 && filter.starts_with(&format!("{MARK}2\n")));
+    let refs=filter.matches(&format!("{SOUND_ROOT}/v2/")).count();
+    ensure!(refs==15 && !filter.contains(&format!("{SOUND_ROOT}/v1/")));
+    println!("v1 {} tiers, v2 {} tiers, {} rules, {} references, {} MP3. Removed: {:?}, added: {:?}",original.len(),updated.len(),count,refs,sounds.len(),original.difference(&updated).collect::<Vec<_>>(),updated.difference(&original).collect::<Vec<_>>());
+    // FilterBlade 1.0.1a deliberately hides this group. Never synthesize an editable Show rule.
+    ensure!(filter.lines().any(|l|l.starts_with("Hide ") && l.contains("$type->currency $tier->e ")));
+    ensure!(original.len()==27 && updated.len()==26 && original.difference(&updated).collect::<Vec<_>>()==["currency e"]);
+    for id in ["currency s", "currency a", "currency b", "currency c", "currency d", "unique t1", "unique t2", "unique t3","omens b","emotions b","catalysts b","essences b"] {
+        ensure!(updated.contains(id), "Lost {id}");
+    }
+    for (name,data) in sounds {
+        for version in ["v1","v2"] {
+            ensure!(fs::read(root.join(SOUND_ROOT).join(version).join(&name))?==data);
+        }
+    }
+    install(root,2,next()?)?;
+    ensure!(install(root,1,first()?).is_err());
+    ensure!(fs::read_to_string(&path)?==filter);
+    fs::write(&path,"# unrelated user file")?;
+    ensure!(install(root,2,next()?).is_err());
+    ensure!(fs::read_to_string(&path)?=="# unrelated user file");
+    Ok(())
 }

@@ -365,6 +365,7 @@ impl App {
     pub(super) unsafe fn build_settings(&mut self) {
         KillTimer(self.root, STATUS_TIMER);
         self.clear_offers();
+        self.public_action = None;
         self.mode = Mode::Settings;
         self.resize(false);
         self.plain_reset("Animori Poe Native | Settings");
@@ -418,10 +419,10 @@ impl App {
         self.label("F5: Send /hideout", 527, 463, 155, 24);
         self.c.hideout = self.check(1042, self.settings.hideout_shortcut, 938, 461);
         self.label(
-            "Manual capture only. Each scan reads one frame.",
+            "Manual capture · one frame per scan",
             42,
             555,
-            566,
+            295,
             24,
         );
         self.c.status = self.label(
@@ -447,25 +448,22 @@ impl App {
             568,
             149,
         );
+        self.btn("Item tools",tools::RULES,344,548,132);
+        self.btn("Wealth Tracker",tools::WEALTH,485,548,144);
         self.btn("Save settings", BSAVE, 812, 568, 151);
         // Keep the draft checkbox alive while Advanced is collapsed. Only Save
         // commits the user's choice; switching sheets abandons it as before.
         self.c.c = self.check(1041, self.settings.anonymous_listings, 42, 621);
-        if !self.advanced || !self.fixture { ShowWindow(self.c.c, SW_HIDE); }
+        if !self.advanced { ShowWindow(self.c.c, SW_HIDE); }
         if self.advanced {
-            self.btn("Refresh poe.ninja", BREFRESH, 42, 612, 152);
+            self.label("Browser trade search", 67, 621, 166, 25);
+            self.btn("Refresh poe.ninja", BREFRESH, 238, 612, 155);
             if !self.fixture && crate::public_release::installed_launcher().is_some() {
-                self.btn("Check for updates", UPDATE_PUBLIC, 222, 612, 162);
-                self.btn("Restore prior version", ROLLBACK_PUBLIC, 410, 612, 172);
+                self.btn(if self.public_check.is_some() { "Checking..." } else { "Check for updates" }, UPDATE_PUBLIC, 410, 612, 160);
+                self.btn("Restore prior version", ROLLBACK_PUBLIC, 585, 612, 177);
             }
         }
-        self.label(
-            "Native preview · immutable GitHub updates",
-            565,
-            626,
-            400,
-            25,
-        );
+        self.label(option_env!("ANIMORI_RELEASE_TAG").unwrap_or("Source preview"), 775, 620, 203, 25);
         InvalidateRect(self.root, null(), 1);
     }
     unsafe fn combo(
@@ -506,7 +504,7 @@ impl App {
         }
         h
     }
-    unsafe fn check(&mut self, id: i32, on: bool, x: i32, y: i32) -> HWND {
+    pub(super) unsafe fn check(&mut self, id: i32, on: bool, x: i32, y: i32) -> HWND {
         let h = self.control(
             "BUTTON",
             "",
@@ -755,6 +753,7 @@ impl App {
         }
     }
     pub(super) unsafe fn paint_desktop(&self, dc: HDC) {
+        if matches!(self.mode,Mode::Tools){self.paint_tools(dc);return;}
         let Some(kind) = self.paint_section() else {
             return;
         };
@@ -1068,7 +1067,9 @@ impl App {
             literal(dc,small,"MIN",f(475,140,58,16),0xb4a69d,center);
             literal(dc,small,"MAX",f(538,140,58,16),0xb4a69d,center);
         }
-        if self.item["Currency"]==true {
+        if let Some(note)=self.unique_index_note() {
+            literal(dc,ui,&note,f(22,150,426,24),0x64534a,center);
+        } else if self.price_reference_feeds().is_some() {
             literal(dc,ui,&window_text(self.c.inspector_note),f(22,150,426,24),0x64534a,center);
         }
         if let Some((text,on))=self.flag_visible_label(){
@@ -1084,7 +1085,7 @@ impl App {
         let slots=if GetClientRect(self.c.table,&mut ledger)!=0 {ledger.bottom/self.sp(paper::OFFER_H).max(1)}else{0};
         let top=SendMessageW(self.c.table, LB_GETTOPINDEX, 0, 0).max(0) as usize;
         let span=self.offer_rows.iter().skip(top).take(slots as usize).filter_map(|r|self.offers.get(r.offer)).collect::<Vec<_>>();
-        let sample=if self.fixture{"SAMPLE LISTINGS"}else{"TRADE LISTINGS"};
+        let sample=if self.fixture{"SAMPLE LISTINGS"}else{"LIVE ON TRADE"};
         let value=if let Some(first)=span.first() {
             if span.iter().any(|r|r.currency != first.currency) {
                 "Mixed currencies".to_owned()
@@ -1094,17 +1095,25 @@ impl App {
                 let abbr=match first.currency.as_str(){"exalted"=>"ex","divine"=>"div","chaos"=>"c",v=>v};
                 if lo==hi {format!("{lo} {abbr}")}else{format!("{lo}–{hi} {abbr}")}
             } else {"Unavailable".to_owned()}
-        } else {"No priced lots".to_owned()};
-        let value_font=if value.chars().count()>13{ui}else{big};
+        } else if self.market.is_some() {
+            "Searching…".to_owned()
+        } else if self.offer_error.is_some() {
+            "Search failed".to_owned()
+        } else if let Some(results)=&self.offer_window {
+            if results.total==0 {"No matches".to_owned()} else {"No priced lots".to_owned()}
+        } else {
+            if self.fixture{"Not searched"}else{"Browser only"}.to_owned()
+        };
+        let value_font=if span.is_empty() || value.chars().count()>13{ui}else{big};
         literal(dc,value_font,&value,f(166,l.estimate+1,122,48),0xf0e2ce,left);
         literal(dc,small,sample,f(304,l.estimate+7,133,19),0xc6b3a4,right);
-        literal(dc,small,"Visible asks · Not a market estimate",f(236,l.estimate+28,201,18),0xc6b3a4,right);
+        literal(dc,small,if self.fixture{"Visible asks · Not a market estimate"}else{"No live feed in this app"},f(236,l.estimate+28,201,18),0xc6b3a4,right);
         if let Some(results)=&self.offer_window {
             literal(dc,ui,&format!("{} / {}",span.len(),results.total),f(22,l.source,75,26),0xc6b3a4,left);
         }
         poly(&[(18,l.sheet+4),(135,l.sheet),(319,l.sheet+2),(452,l.sheet-2),(450,l.bottom-1),(440,l.bottom+4),(18,l.bottom+4)],paper::PAPER);
         desk_ink::price_stamp(dc,f(29,l.sheet+3,124,23),"PRICE SHEET",self.dpi,3,paper::PAPER,0x231b18,17);
-        literal(dc,small,if self.fixture{"Sample Data"}else{"Listed prices"},f(329,l.sheet+2,109,23),0x674f47,right);
+        literal(dc,small,if self.fixture{"Sample Data"}else if self.stone(){"Build check"}else{"Trade website"},f(329,l.sheet+2,109,23),0x674f47,right);
         draw(25,l.header-2,414,1,0xbca998);
         if !self.price_advanced && self.full_offer.is_none() && !self.showing_raw && !self.showing_criteria && self.offer_rows.len()>slots as usize {
             let frac=slots as f64 / self.offer_rows.len() as f64;

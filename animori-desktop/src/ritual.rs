@@ -44,14 +44,16 @@ fn px(s: &Shot, x: f64, y: f64) -> Option<[f64; 4]> {
     Some(std::array::from_fn(|j| s.bgra[i + j] as f64 / 255.0))
 }
 fn load() -> Option<Templates> {
-    let r = root()?;
+    let r = root();
     let anchor = png(&r.join("favours-tribute-bar.png")).ok()?;
     let specs: Vec<Spec> =
         serde_json::from_slice(&std::fs::read(r.join("ritual-items.json")).ok()?).ok()?;
     let icons = specs
         .into_iter()
         .filter_map(|sp| {
-            let i = png(&r.join("ritual").join(sp.file)).ok()?;
+            let key=std::path::Path::new(&sp.file);
+            if key.file_name()!=Some(key.as_os_str()) || sp.file.contains(['/', '\\', ':']) {return None;}
+            let i = png(&r.join("ritual").join(key)).ok()?;
             let mut ref_data = Vec::new();
             for y in (2..i.height.saturating_sub(2)).step_by(4) {
                 for x in (2..i.width.saturating_sub(2)).step_by(4) {

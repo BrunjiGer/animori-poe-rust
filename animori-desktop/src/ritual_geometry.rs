@@ -9,13 +9,50 @@ pub(super) const ROWS: usize = 10;
 
 // Captures are physical client pixels, not a desktop screenshot with an HWND
 // offset baked in. All landmark coordinates below are UI-reference units.
+#[derive(serde::Deserialize)]
 struct Pattern {
     size: (f64, f64),
-    samples: [u8; 100],
+    samples: Vec<u8>,
 }
-#[path = "ritual_patterns.rs"]
-mod artwork;
-use artwork::*;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Patterns {
+    empty_tile: Pattern,
+    top_close: Pattern,
+    top_info: Pattern,
+    inv_left: Pattern,
+    inv_right: Pattern,
+    inv_bottom_left: Pattern,
+    inv_bottom_right: Pattern,
+    current_info: Option<Pattern>,
+    current_close: Option<Pattern>,
+    current_favours: Option<Pattern>,
+    current_empty: Option<Pattern>,
+}
+
+fn patterns() -> Option<std::sync::Arc<Patterns>> {
+    static DATA: std::sync::OnceLock<Option<std::sync::Arc<Patterns>>>=std::sync::OnceLock::new();
+    DATA.get_or_init(|| {
+        let f=crate::stash::root().join("ritual-geometry.json");
+        if std::fs::metadata(&f).ok()?.len()>32768 {return None;}
+        let input: Patterns=serde_json::from_slice(&std::fs::read(f).ok()?).ok()?;
+        let legacy = [&input.empty_tile, &input.top_close, &input.top_info, &input.inv_left,
+            &input.inv_right, &input.inv_bottom_left, &input.inv_bottom_right];
+        let current = [&input.current_info, &input.current_close,
+            &input.current_favours, &input.current_empty];
+        let valid = legacy.into_iter().chain(current.into_iter().filter_map(Option::as_ref))
+            .all(|p| p.samples.len() == 100 && (10.0..=300.0).contains(&p.size.0)
+                && (10.0..=300.0).contains(&p.size.1));
+        valid.then(|| std::sync::Arc::new(input))
+    }).clone()
+}
+
+pub(crate) fn templates_present() -> bool { patterns().is_some() }
+pub(super) fn current_present()->bool{
+    patterns().is_some_and(|p|p.current_info.is_some()&&p.current_close.is_some()
+        &&p.current_favours.is_some()&&p.current_empty.is_some())
+}
 
 fn grey(s: &Shot, x: f64, y: f64) -> Option<f64> {
     let (x, y) = (x.round() as i64, y.round() as i64);
@@ -94,13 +131,13 @@ pub(super) enum Locate {
     One(Grid),
 }
 
-fn inventory_edge(s: &Shot, scale: f64) -> Option<i32> {
+fn inventory_edge(s: &Shot, scale: f64, patterns: &Patterns) -> Option<i32> {
     let width = (s.width as f64 / scale).round() as i32;
     let samples = [
-        (INV_LEFT, 0, 470),
-        (INV_RIGHT, 790, 420),
-        (INV_BOTTOM_LEFT, 60, 620),
-        (INV_BOTTOM_RIGHT, 760, 640),
+        (&patterns.inv_left, 0, 470),
+        (&patterns.inv_right, 790, 420),
+        (&patterns.inv_bottom_left, 60, 620),
+        (&patterns.inv_bottom_right, 760, 640),
     ];
     let mut best: Option<(f64, i32)> = None;
     let mut strong: Option<(f64, i32)> = None;
@@ -208,7 +245,37 @@ fn decorate(s: &Shot, grid: Grid, left: i32, dx: f64, dy: f64, p: &Pattern) -> b
     false
 }
 
-fn grid_texture(s: &Shot, grid: Grid) -> Vec<(usize, usize)> {
+fn current_corners(s: &Shot, grid: Grid, patterns: &Patterns) -> bool {
+    let (Some(title), Some(info), Some(close)) = (
+        patterns.current_favours.as_ref(), patterns.current_info.as_ref(),
+        patterns.current_close.as_ref(),
+    ) else { return false; };
+    let best = |dx: f64, dy: f64, p: &Pattern| {
+        let mut v: f64 = -1.0;
+        for y in [-4., -2., 0., 2., 4.] {
+            for x in [-4., -2., 0., 2., 4.] {
+                v = v.max(pattern_score(
+                    s,
+                    p,
+                    grid.origin.0 as f64 + dx + x,
+                    grid.origin.1 as f64 + dy + y,
+                    grid.scale,
+                    grid.scale,
+                    false,
+                ));
+            }
+        }
+        v
+    };
+    // The shared lower Tribute art alone can also be present out in the world.
+    // Require two independently spaced marks on the actual Favours frame.
+    let title = best(284., -173., title);
+    let info = best(-29., -168., info);
+    let close = best(830., -168., close);
+    (title >= 0.86 && (info >= 0.86 || close >= 0.86)) || (info >= 0.93 && close >= 0.93)
+}
+
+fn grid_texture(s: &Shot, grid: Grid, patterns: &Patterns) -> Vec<(usize, usize)> {
     let mut evidence = Vec::new();
     for y in 0..ROWS {
         for x in 0..COLS {
@@ -217,7 +284,10 @@ fn grid_texture(s: &Shot, grid: Grid) -> Vec<(usize, usize)> {
             }
             let bx = grid.origin.0 as f64 + x as f64 * CELL + 3.0;
             let by = grid.origin.1 as f64 + y as f64 * CELL + 3.0;
-            if pattern_score(s, &EMPTY_TILE, bx, by, grid.scale, grid.scale, true) >= 0.71 {
+            if pattern_score(s, &patterns.empty_tile, bx, by, grid.scale, grid.scale, true) >= 0.71
+                || patterns.current_empty.as_ref().is_some_and(|p|
+                    pattern_score(s, p, bx, by, grid.scale, grid.scale, true) >= 0.85)
+            {
                 evidence.push((x, y));
             }
         }
@@ -230,6 +300,7 @@ fn supported_grid(
     origin: (i32, i32),
     scale: f64,
     inventory: Option<i32>,
+    patterns: &Patterns,
 ) -> Option<Grid> {
     let full = scale_box(
         origin.0 as f64,
@@ -261,7 +332,7 @@ fn supported_grid(
         usable,
         trusted: false,
     };
-    let cells = grid_texture(s, grid);
+    let cells = grid_texture(s, grid, patterns);
     let x_min = cells.iter().map(|(x, _)| *x).min();
     let x_max = cells.iter().map(|(x, _)| *x).max();
     let y_min = cells.iter().map(|(_, y)| *y).min();
@@ -279,16 +350,16 @@ fn supported_grid(
         inventory.unwrap_or(frame.w),
         -25.,
         -140.,
-        &TOP_INFO,
+        &patterns.top_info,
     ) && decorate(
         s,
         grid,
         inventory.unwrap_or(frame.w),
         705.,
         -142.,
-        &TOP_CLOSE,
+        &patterns.top_close,
     );
-    grid.trusted = corners || (cells.len() >= 6 && spans_rows && spans_width);
+    grid.trusted = corners || current_corners(s, grid, patterns) || (cells.len() >= 6 && spans_rows && spans_width);
     if grid.trusted {
         return Some(grid);
     }
@@ -313,6 +384,7 @@ fn supported_grid(
 }
 
 pub(super) fn locate(s: &Shot, anchor: &Shot) -> Locate {
+    let Some(patterns) = patterns() else { return Locate::NotRitual; };
     let scale = s.height as f64 / 1440.;
     if !(0.47..=3.0).contains(&scale) {
         return Locate::NotRitual;
@@ -365,7 +437,7 @@ pub(super) fn locate(s: &Shot, anchor: &Shot) -> Locate {
     candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut distinct: Vec<(i32, i32)> = Vec::new();
     let mut best: Option<Grid> = None;
-    let inventory = inventory_edge(s, scale);
+    let inventory = inventory_edge(s, scale, &patterns);
     for (_, x, y) in candidates {
         if distinct
             .iter()
@@ -374,7 +446,7 @@ pub(super) fn locate(s: &Shot, anchor: &Shot) -> Locate {
             continue;
         }
         distinct.push((x, y));
-        let Some(grid) = supported_grid(s, (x, y), scale, inventory) else {
+        let Some(grid) = supported_grid(s, (x, y), scale, inventory, &patterns) else {
             continue;
         };
         if best.is_some() {

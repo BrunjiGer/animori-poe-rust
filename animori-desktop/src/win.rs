@@ -5,6 +5,8 @@ use crate::{
     store::{Ledger, OpenRun, Run, Settings, Store, checked_number},
 };
 use serde_json::{Value, json};
+#[path = "win_tools.rs"]
+mod tools;
 #[path = "win_desk.rs"]
 mod desk;
 #[path = "win_filters.rs"]
@@ -19,6 +21,8 @@ mod rail;
 mod chrome;
 #[path = "win_reference.rs"]
 mod reference;
+#[path = "win_tactile.rs"]
+mod tactile;
 #[path = "win_theme.rs"]
 mod theme;
 use std::{
@@ -58,8 +62,6 @@ const UI_MODE: i32 = 104;
 const BSAVE: i32 = 105;
 const BADD: i32 = 106;
 const BREFRESH: i32 = 107;
-const UPDATE_PUBLIC: i32 = 289;
-const ROLLBACK_PUBLIC: i32 = 290;
 const BQUIT: i32 = 108;
 const LIST: i32 = 109;
 const BTN_MODE: i32 = 111;
@@ -77,6 +79,9 @@ const BQUOTE: i32 = 121;
 const HOME_ROWS: i32 = 251;
 const FARM_ROWS: i32 = 252;
 const STATUS_TIMER: usize = 40;
+const PUBLIC_CHECK_DONE: u32 = WM_APP + 96;
+const UPDATE_PUBLIC: i32 = 289;
+const ROLLBACK_PUBLIC: i32 = 290;
 const STARTUP_TOGGLE: i32 = 115;
 const TID: usize = 23;
 const BST_CHECKED: u32 = 1;
@@ -89,16 +94,18 @@ pub static PAINT_COUNT: AtomicUsize = AtomicUsize::new(0);
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 
 #[derive(Clone)]
-struct Filter {
-    id: String,
-    caption: String,
-    roll: Option<f64>,
-    low: String,
-    high: String,
-    enabled: bool,
+pub(crate) struct Filter {
+    pub(crate) id: String,
+    pub(crate) caption: String,
+    pub(crate) roll: Option<f64>,
+    pub(crate) low: String,
+    pub(crate) high: String,
+    pub(crate) enabled: bool,
+    pub(crate) manual: bool,
 }
 #[derive(Clone, Copy)]
 enum Mode {
+    Tools,
     Filters,
     Home,
     Settings,
@@ -256,7 +263,10 @@ struct App {
     sheet: desk::Sheet,
     visible_rewards: Vec<usize>,
     advanced: bool,
+    public_action: Option<crate::public_session::Action>,
+    public_check: Option<mpsc::Receiver<Result<Option<String>, ()>>>,
     filter_ui: filter_panel::FiltersUi,
+    tools: tools::Tools,
     store: Store,
     settings: Settings,
     ledger: Ledger,
@@ -274,6 +284,7 @@ struct App {
     return_to: HWND,
     market: Option<mpsc::Receiver<Result<market::Results, market::MarketError>>>,
     market_cancel: Option<Arc<AtomicBool>>,
+    offer_error: Option<market::MarketError>,
     cursor: Option<market::Cursor>,
     offer_window: Option<OfferWindow>,
     offers: Vec<market::Listing>,
@@ -391,10 +402,10 @@ unsafe extern "system" fn hook(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT 
                     | ((down(VK_CONTROL) as isize) << 1)
                     | ((down(VK_SHIFT) as isize) << 2);
                 let id = (flags << 16) | vk;
-                let cmd = if id == KEY_PRICE.load(Ordering::Relaxed) {
-                    PRICE
-                } else if id == KEY_SCAN.load(Ordering::Relaxed) {
-                    SCAN
+                let check=shortcut(flags,vk);
+                let cmd = if check != 0 {check
+                } else if let Some(index)=tools::bound(id) {
+                    tools::FIRE+index as u32
                 } else if id == ((3 << 16) | b'P' as isize) {
                     FARM
                 } else if flags == 0
@@ -465,6 +476,16 @@ unsafe fn copy_key() -> bool {
         input.as_ptr(),
         std::mem::size_of::<INPUT>() as i32,
     ) == input.len() as u32
+}
+fn shortcut(flags:isize,vk:isize) -> u32 {
+    let id=(flags<<16)|vk;
+    if id==KEY_PRICE.load(Ordering::Relaxed){PRICE}
+    else if id==KEY_SCAN.load(Ordering::Relaxed){SCAN}
+    else {0}
+}
+fn copied_item(text:Option<String>)->Result<(Value,String),String>{
+    text.ok_or_else(|| "Clipboard unavailable. Try again.".to_owned())
+        .and_then(|s| market::item(&s).map(|i| (i, s)))
 }
 unsafe fn clipboard(h: HWND) -> Option<String> {
     // One attempt per manually requested action; borrowed memory is not retained.
@@ -664,6 +685,51 @@ impl App {
             ShowWindow(self.root, SW_HIDE);
         }
     }
+    unsafe fn review_case(&mut self, scene: &str) -> Result<(),String>{
+        if !self.fixture || shortcut(1,b'E' as isize)!=PRICE || shortcut(1,b'F' as isize)!=SCAN {
+            return Err("Wrong input path for fixture".into());
+        }
+        let (raw,want,bounds):(&str,&[&str],Option<(&str,&str)>)=match scene {
+            "price-live-weapon" => ("Item Class: One Hand Swords\nRarity: Rare\nTouch of Ruin\nAncestral Sword\n--------\nPhysical Damage: 122-263\nAttacks per Second: 1.62\n--------\n15% increased Attack Speed\n+82 to Accuracy Rating\n+10 to all Attributes",&["explicit.stat_210067635"],Some(("12","20"))),
+            "price-live-allres" => ("Item Class: Rings\nRarity: Rare\nDemo Ring\nGold Ring\n--------\n-12% to Fire Resistance\n+25% to Cold Resistance\n-5% to Lightning Resistance\n+9% to Chaos Resistance\n+10% to all Elemental Resistances",&["explicit.stat_2901986750"],Some(("8","12"))),
+            "price-live-global" => ("Item Class: Gloves\nRarity: Rare\nStorm Hold\nIron Gauntlets\n--------\n15% increased Attack Speed\n+34 to maximum Life",&["explicit.stat_681332047"],Some(("10","18"))),
+            "price-live-affinity" | "price-live-full" | "price-live-vitae" =>
+                ("Item Class: Jewels\nRarity: Unique\nPale Sovereign's Demand\nDiamond\n--------\nLimited to: 1\n--------\nItem Level: 82\n--------\nGrants Lesser Impact Affinity\nGrants Moderate Resilience Affinity\nGrants Greater Vitae Affinity",if scene=="price-live-vitae"{&["explicit.stat_2541588780|7"]}else{&["explicit.stat_1867001943|5","explicit.stat_3850797892|28","explicit.stat_2541588780|7"]},None),
+            _=>return Err("Unknown review case".into())
+        };
+        let (item,full)=copied_item(Some(raw.to_owned()))?;
+        self.item_view(item,&full);
+        self.command(price_view::CLEAR_ITEM_FILTERS,0);
+        for id in want {
+            let row=self.tooltip.iter().position(|r|r.index.is_some_and(|i|self.filters[i].id==*id))
+                .ok_or_else(||format!("No exact row for {id}. Parsed {:?}",self.filters.iter().map(|s|s.id.as_str()).collect::<Vec<_>>()))?;
+            self.toggle_tooltip(row,false);
+            if let Some((lo,hi))=bounds {
+                self.toggle_tooltip(row,true);
+                show(self.c.range_min,hi);
+                show(self.c.range_max,lo);
+                if self.current_trade_link().is_ok(){return Err("Reversed bounds accepted".into())}
+                show(self.c.range_min,lo);
+                show(self.c.range_max,hi);
+                self.save_range_fields();
+                self.close_range();
+            }
+        }
+        let link=self.current_trade_link()?;
+        let q=self.current_query()?;
+        let picked=q["query"]["stats"][0]["filters"].as_array().ok_or("No predicates")?;
+        if picked.len()!=want.len()||want.iter().any(|id|!picked.iter().any(|f|f["id"]==*id && f["value"].get("option").is_none())) {return Err(format!("Lost or added stat: {q}"))}
+        self.command(SHOW_DETAILS,0);
+        if window_text(self.c.details).replace("\r\n","\n")!=raw {return Err("Item text preview incomplete".into())}
+        self.command(SHOW_DETAILS,0);
+        self.command(BOPEN,0);
+        if !window_text(self.c.status).contains("browser not opened"){return Err("Wrong button path".into())}
+        self.tray_action(tray::LAST_PRICE);
+        if self.current_trade_link()?!=link{return Err("Changed after Last Price Check".into())}
+        if scene=="price-live-full" { self.command(SHOW_DETAILS,0); }
+        println!("Shortcut mapping + copied sample + row selection + Item text + BOPEN + Last Price Check. No game or external browser. URL {link}");
+        Ok(())
+    }
     unsafe fn item_view(&mut self, item: Value, full: &str) {
         self.build_price(item, full);
     }
@@ -680,15 +746,15 @@ impl App {
         EnableWindow(self.c.more, 0);
         self.set_offer_visible(false);
         show(self.c.offer_status,"Criteria changed");
-        self.status(if self.fixture {
+        self.status(if self.settings.anonymous_listings || self.fixture {
             "Criteria changed. Press Enter to search."
-        } else { "Criteria changed. Use Open on PoE Trade." });
+        } else { "Open on PoE Trade for current listings." });
     }
     unsafe fn tray_action(&mut self, action: u32) {
         match action {
-            tray::SHOW | tray::JOURNAL | tray::SETTINGS | tray::SOUND_PACK => {
+            tray::SHOW | tray::JOURNAL | tray::SETTINGS | tray::SOUND_PACK | tray::TOOLS | tray::WEALTH => {
                 self.return_to = null_mut();
-                if action == tray::JOURNAL {
+                if action==tray::TOOLS {self.tools_page(tools::RULES)} else if action==tray::WEALTH {self.tools_page(tools::WEALTH)} else if action == tray::JOURNAL {
                     self.farm();
                 } else if action == tray::SOUND_PACK {
                     self.build_filters();
@@ -711,6 +777,9 @@ impl App {
         }
     }
     unsafe fn current_query(&self) -> Result<Value, String> {
+        if let Some(reason) = market::unique_index(&self.item).blocks_regular_search() {
+            return Err(reason.into());
+        }
         let fs = self.local_filters()?;
         let mut item = self.item.clone();
         if let Some(name) = item["SelectedUnique"].as_str() {
@@ -742,7 +811,119 @@ impl App {
         }
         market::link(league, &q)
     }
+    unsafe fn unique_browser_link(&self) -> Result<String, String> {
+        let q = market::unique_browser_query(&self.item, self.listing_options())?;
+        // Not the previous listing cursor or the filtered search. This URL
+        // is deliberately rebuilt from exact name/base and market settings.
+        market::link(self.settings.league(), &q)
+    }
+    unsafe fn open_trade_link(&self, request: Result<String, String>, identity_only: bool) {
+        match request {
+            Ok(_) if self.fixture => self.status(if identity_only {
+                "Exact-pair preview · browser not opened."
+            } else { "Filtered preview · browser not opened." }),
+            Ok(url) if !url.starts_with("https://pathofexile2.com/trade/search/poe2/") =>
+                self.status("Unexpected Trade address. Browser not opened."),
+            Ok(url) => {
+                let result = ShellExecuteW(
+                    self.root, w("open").as_ptr(), w(&url).as_ptr(), null(), null(), SW_SHOWNORMAL,
+                );
+                if std::env::args().nth(1).as_deref()==Some("--review-item") {
+                    println!("{} explicit browser click successful={} url={}",chrono::Utc::now().to_rfc3339(),result as isize>32,url);
+                }
+                if result as isize <= 32 { self.status("Couldn't open the browser."); }
+                else if identity_only {
+                    self.status("Opened name + base · filters kept here.");
+                } else { self.status("Live listings in browser. Filters kept here."); }
+            }
+            Err(e) => self.status(&e),
+        }
+    }
+
+    unsafe fn request_maintenance(&mut self, id: i32) {
+        use crate::{public_release as channel, public_session::{self, Action}};
+        if !self.advanced || self.fixture || channel::installed_launcher().is_none() {
+            self.status("Open Settings from the installed public launcher.");
+            return;
+        }
+        let button = GetDlgItem(self.root, id);
+        if button.is_null() { return; }
+        if self.public_check.is_some() {
+            self.status("Checking for updates. Please wait.");
+            return;
+        }
+        let action = if id == UPDATE_PUBLIC { Action::Update } else { Action::Restore };
+        if self.public_action == Some(action) {
+            public_session::on_clean_exit(action);
+            PostQuitMessage(0);
+            return;
+        }
+        self.reset_public_buttons();
+        if action == Action::Restore {
+            match channel::home().and_then(|root| channel::previous_tag(&root)) {
+                Ok(Some(tag)) => {
+                    self.public_action = Some(action);
+                    show(button, "Restore & restart");
+                    self.status(&format!("{tag} available. Save edits before restarting."));
+                }
+                Ok(None) => self.status("No previous version is installed."),
+                Err(_) => self.status("Previous version unavailable. Nothing changed."),
+            }
+            return;
+        }
+        let hwnd = self.root as isize;
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::Builder::new().name("public-version-check".into()).spawn(move || {
+            let value = channel::home().and_then(|root| channel::check(&root))
+                .map(|update| update.map(|u| u.payload.tag))
+                .map_err(|_| ());
+            if tx.send(value).is_ok() {
+                unsafe { PostMessageW(hwnd as HWND, PUBLIC_CHECK_DONE, 0, 0); }
+            }
+        });
+        if worker.is_ok() {
+            self.public_check = Some(rx);
+            show(button, "Checking...");
+            self.status("Checking GitHub for a newer app version...");
+        } else {
+            self.status("Could not start the update check.");
+        }
+    }
+
+    unsafe fn reset_public_buttons(&mut self) {
+        self.public_action = None;
+        for (id, label) in [(UPDATE_PUBLIC, "Check for updates"), (ROLLBACK_PUBLIC, "Restore prior version")] {
+            let button = GetDlgItem(self.root, id);
+            if !button.is_null() { show(button, label); }
+        }
+    }
+
+    unsafe fn finish_public_check(&mut self) {
+        let Some(rx) = &self.public_check else {return};
+        let result = match rx.try_recv() {
+            Ok(value) => value,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err(()),
+        };
+        self.public_check = None;
+        if !matches!(self.mode, Mode::Settings) || !self.advanced { return; }
+        self.reset_public_buttons();
+        match result {
+            Ok(Some(tag)) => {
+                self.public_action = Some(crate::public_session::Action::Update);
+                show(GetDlgItem(self.root,UPDATE_PUBLIC), "Update & restart");
+                self.status(&format!("{tag} available. Save edits before restarting."));
+            }
+            Ok(None) => self.status("No newer public preview was found."),
+            Err(()) => self.status("Could not verify GitHub releases. Try again later."),
+        }
+    }
+
     unsafe fn command(&mut self, id: i32, notice: usize) {
+        if self.public_action.is_some() && matches!(self.mode,Mode::Settings)
+            && !matches!(id, UPDATE_PUBLIC | ROLLBACK_PUBLIC) && (notice == 0 || notice==EN_CHANGE as usize || notice==CBN_SELCHANGE as usize) {
+            self.reset_public_buttons();
+        }
         if rail::id_in_rail(id) { self.rail_input(id,notice); return; }
         if matches!(self.mode,Mode::Price) && id==price_view::CULTIVATED && (notice==CBN_SELCHANGE as usize||notice==CBN_CLOSEUP as usize) {
             self.set_cultivated();
@@ -773,12 +954,13 @@ impl App {
             }
             return;
         }
-        if notice > 1
+        if notice > 1 && !matches!(self.mode, Mode::Tools)
             && !(matches!(self.mode, Mode::Price) && id == price_ui::OFFER_ID && notice == 2)
         {
             return;
         }
         match id {
+            tools::RULES..=tools::WEALTH if notice==0 => {self.tools_page(id);return;}
             filter_panel::F_NAV => {
                 self.build_filters();
                 return;
@@ -794,6 +976,7 @@ impl App {
             _ => (),
         }
         match self.mode {
+            Mode::Tools => self.tools_action(id, notice),
             Mode::Home => match id {
                 BSETTINGS => self.build_settings(),
                 BTN_MODE => self.farm(),
@@ -839,7 +1022,7 @@ impl App {
                         self.status("Use Alt, Ctrl or Shift with a letter, digit or function key.");
                         return;
                     };
-                    if a == b || a == (3 << 16 | b'P' as isize) || b == (3 << 16 | b'P' as isize) {
+                    if tools::bound(a).is_some() || tools::bound(b).is_some() || a == b || a == (3 << 16 | b'P' as isize) || b == (3 << 16 | b'P' as isize) {
                         self.status("That shortcut is already in use.");
                         return;
                     }
@@ -896,16 +1079,7 @@ impl App {
                         self.status("Settings could not be saved.");
                     }
                 }
-                UPDATE_PUBLIC | ROLLBACK_PUBLIC if !self.fixture => {
-                    use std::os::windows::process::CommandExt;
-                    if let Some(exe)=crate::public_release::installed_launcher() {
-                        let arg=if id==UPDATE_PUBLIC {"--check-updates"} else {"--rollback"};
-                        match std::process::Command::new(exe).arg(arg).creation_flags(0x08000000).spawn(){
-                            Ok(_) => self.status("Opened Animori Poe's updater."),
-                            Err(_) => self.status("Could not open the verified public launcher."),
-                        }
-                    }
-                },
+                UPDATE_PUBLIC | ROLLBACK_PUBLIC if !self.fixture => self.request_maintenance(id),
                 STARTUP_TOGGLE if !self.fixture && !self.c.startup.is_null() => {
                     match crate::install::startup_configured()
                         .and_then(|old| crate::install::set_startup(!old).map(|_| !old))
@@ -963,36 +1137,14 @@ impl App {
                 price_view::CLOSE_RANGE => self.close_range(),
                 PRESET_EXACT | PRESET_LOWER | PRESET_CLEAR => self.preset(id),
                 UI_MODE => self.home(),
-                price_view::PURCHASE | price_view::CURRENCY | price_view::LISTED
-                    if notice==CBN_SELCHANGE as usize=>{
-                        self.listing_preference=Some(self.listing_options());
-                        self.invalidate();
-                    },
-                BOPEN if self.fixture || std::env::var_os("ANIMORI_SOURCE_FIXTURES").is_some_and(|v|v=="1") =>
-                    self.status("Fixtures never open an external browser."),
                 price_view::RARITY | price_view::BASE_SELECT | price_view::BASE_RARITY => self.pick_rarity(),
-                BOPEN => match self.current_trade_link() {
-                    Ok(url) => {
-                        let result = ShellExecuteW(
-                            self.root,
-                            w("open").as_ptr(),
-                            w(&url).as_ptr(),
-                            null(),
-                            null(),
-                            SW_SHOWNORMAL,
-                        );
-                        if result as isize <= 32 {
-                            self.status("Couldn't open the browser.");
-                        }
-                    }
-                    Err(e) => self.status(&e),
-                },
-                BCHECK if !self.fixture => {
-                    self.status("Live listings are not bundled. Use Open on PoE Trade.");
-                },
+                BOPEN => self.open_trade_link(self.current_trade_link(), false),
+                price_view::NAME_BASE_TRADE => self.open_trade_link(self.unique_browser_link(), true),
                 BCHECK => {
                     if self.price_advanced { self.toggle_price_advanced(); }
-                    self.load_offer_page(false);
+                    if self.fixture { self.load_offer_page(false); }
+                    else if !self.settings.anonymous_listings { self.live_offer_opt_in(); }
+                    else { self.open_trade_link(self.current_trade_link(), false); }
                 },
                 MORE_OFFERS if self.recovery.is_some() => self.change_one_filter(),
                 MORE_OFFERS => self.load_offer_page(true),
@@ -1011,6 +1163,7 @@ impl App {
         unsafe { self.hide_offer_peek(); }
         self.market = None;
         self.cursor = None;
+        self.offer_error = None;
         self.offer_window = None;
         self.recovery = None;
         self.offers.clear();
@@ -1018,12 +1171,12 @@ impl App {
     }
     unsafe fn live_offer_opt_in(&mut self) {
         use crate::diagnostics::Event;
-        self.log(Event::PriceCheck { phase: "live_offers_off", count: 0 });
+        self.log(Event::PriceCheck { phase: "browser_search_off", count: 0 });
         let check = GetDlgItem(self.root, BCHECK);
         if !self.offer_opt_in_pending {
             self.offer_opt_in_pending = true;
-            show(check, "Allow direct offers");
-            self.status("Allow automatic anonymous searches on Evaluate?");
+            show(check, "Enable browser search");
+            self.status("Use your browser for live listings?");
         } else {
             let mut s = self.settings.clone();
             s.anonymous_listings = true;
@@ -1031,19 +1184,18 @@ impl App {
             if self.settings_valid && self.store.write_settings(&s).is_ok() {
                 self.settings = s;
                 show(check, "Search listings");
-                self.status("Enabled. Search listings submits the selected filters.");
-                self.log(Event::PriceCheck { phase: "live_offers_enabled", count: 0 });
+                self.status("Search listings opens your browser.");
+                self.log(Event::PriceCheck { phase: "browser_search_enabled", count: 0 });
             } else {
-                show(check, "Enable live offers…");
-                self.status("Could not save permission. Live offers remain off.");
+                show(check, "Enable browser search");
+                self.status("Could not save permission. Browser search remains off.");
             }
         }
         self.layout_price();
         InvalidateRect(check, null(), 0);
     }
 
-    // An Evaluate action is one request, never a network retry. Consent
-    // can only be changed with the separate, explicit button in the UI.
+    // Automated refresh is limited to offline samples. Browser opens require explicit action.
     unsafe fn refresh_after_action(&mut self) {
         if self.fixture && self.settings.anonymous_listings && !self.offer_opt_in_pending && self.market.is_none() {
             self.load_offer_page(false);
@@ -1064,12 +1216,12 @@ impl App {
             return false;
         }
         if repeat || self.market.is_some() { return true; }
-        if !self.fixture {
-            self.status("Live listings are not bundled. Use Open on PoE Trade.");
+        if let Some(reason) = market::unique_index(&self.item).blocks_regular_search() {
+            self.status(reason);
             return true;
         }
         if !self.settings.anonymous_listings || self.offer_opt_in_pending {
-            self.status("Enable live offers with a click, or open trade site.");
+            self.status("Use Open on PoE Trade for current listings.");
             return true;
         }
         self.command(BCHECK, 0);
@@ -1081,8 +1233,12 @@ impl App {
         if self.market.is_some() {
             return;
         }
+        if let Some(reason) = market::unique_index(&self.item).blocks_regular_search() {
+            self.status(reason);
+            return;
+        }
         if !self.fixture {
-            self.status("Live listings are not bundled. Use Open on PoE Trade.");
+            self.status("Native listings unavailable. Open on PoE Trade uses your current filters.");
             return;
         }
         let q = match self.current_query() {
@@ -1122,43 +1278,34 @@ impl App {
             self.set_offer_visible(false);
             None
         };
+        self.offer_error = None;
         EnableWindow(self.c.more, 0);
         if self.fixture {
             // Fixture swaps only the response transport. The app itself still
             // validates the selected modifiers, mode, league and original cursor.
+            self.mark_offer_progress(more);
             self.fixture_attempts += 1;
             match market::fixture_request(&l, &q, cursor) {
                 Ok(result) => self.add_offer_page(result),
-                Err(error) => self.status(&error.to_string()),
+                Err(error) => {
+                    self.offer_error=Some(error);
+                    self.set_offer_visible(!self.offers.is_empty());
+                    show(self.c.offer_status,"Search unavailable");
+                    self.status(&self.offer_error.as_ref().unwrap().to_string())
+                },
             }
             return;
         }
-        let h = self.root as isize;
-        let (tx, rx) = mpsc::channel();
-        let token = Arc::new(AtomicBool::new(false));
-        self.market = Some(rx);
-        self.market_cancel = Some(token.clone());
-        self.log(Event::PriceCheck { phase: if more { "page_requested" } else { "search_requested" }, count: 0 });
-        self.mark_offer_progress(more);
-        std::thread::spawn(move || {
-            let wanted = || !token.load(Ordering::Acquire);
-            let result = if let Some(c) = cursor {
-                market::more(c, &l, &q, wanted)
-            } else {
-                market::search_if(&l, &q, wanted)
-            };
-            if tx.send(result).is_ok() {
-                PostMessageW(h as HWND, MARKET, 0, 0);
-            }
-        });
     }
     unsafe fn mark_offer_progress(&self, more: bool) {
         show(self.c.offer_status, if more { "Next page…" } else { "Searching…" });
         if !more { show(self.c.no_offers, "Checking official trade…"); }
         self.status(if more { "Loading the next offer page." } else { "Loading matching offers." });
+        theme::redraw(self.root);
     }
 
     unsafe fn add_offer_page(&mut self, r: market::Results) {
+        self.offer_error = None;
         let current=self.offer_window.get_or_insert_with(OfferWindow::default);
         current.handoff=r.handoff;
         current.total=r.total;
@@ -1257,16 +1404,13 @@ impl App {
                 show(self.c.offer_status, if self.offers.is_empty() {
                     "Search unavailable"
                 } else { "Next page unavailable" });
-                self.status(&e.to_string());
-                if self.offers.is_empty(){
-                    show(self.c.no_offers,if matches!(e,market::MarketError::Blocked) {
-                        "Official trade refused direct listings."
-                    } else if matches!(e,market::MarketError::TooComplex) {
-                        "Search too complex. Deselect a criterion and try again."
-                    } else {
-                        "No results loaded. See the status below."
-                    });
+                let message = e.to_string();
+                self.offer_error = Some(e);
+                self.status(&message);
+                if self.offers.is_empty() {
+                    show(self.c.no_offers,&message);
                 }
+                theme::redraw(self.root);
             }
         }
     }
@@ -1373,7 +1517,7 @@ impl App {
         }
     }
     unsafe fn price_status(&self, caption: &str) {
-        if matches!(self.mode, Mode::Home | Mode::Settings) {
+        if matches!(self.mode, Mode::Home | Mode::Settings) || (matches!(self.mode,Mode::Tools)&&self.tools.page==tools::WEALTH) {
             self.status(caption);
         }
     }
@@ -1385,7 +1529,7 @@ impl App {
             diagnostics::Event,
             price_flow::{Decision, Request},
         };
-        if self.fixture {
+        if self.fixture || std::env::args().nth(1).as_deref()==Some("--review-item") {
             if manual {
                 self.price_status("Network is disabled in the sample view.");
             }
@@ -1509,7 +1653,7 @@ impl App {
             let mut saved = true;
             if result.updated > 0
                 && result.book.league == job.req.league
-                && !result.book.index.is_empty()
+                && (!result.book.index.is_empty() || result.book.feeds.values().any(|f| !f.index.is_empty()))
             {
                 saved = self.store.write_book(&result.book).is_ok();
                 self.book = result.book;
@@ -1538,13 +1682,14 @@ impl App {
                     }
                 )
             };
-            if let Some(scene) = self.latest_scan.take() {
+            if job.req.feeds.iter().any(|feed| *feed != crate::prices::LINEAGE_FEED)
+                && let Some(scene) = self.latest_scan.take() {
                 if scene.league == job.req.league {
                     self.remember_scan_read(&scene.read, scene.at);
                     let (labels, header) = self.scan_display(&scene.read);
                     let count = labels.len();
                     let updated = crate::scan_events::current(scene.game, scene.ticket)
-                        && scene.since.elapsed() < Duration::from_secs(6)
+                        && scene.since.elapsed() < Duration::from_secs(24)
                         && GetForegroundWindow() == scene.game
                         && crate::overlay::refresh(scene.game, scene.frame, labels, header);
                     self.log(Event::Reprice {
@@ -1559,6 +1704,16 @@ impl App {
         }
         if let Some(need) = queued.filter(|q| q.league == self.settings.league()) {
             self.request_prices(&need.feeds, need.manual);
+        }
+        // A gem was opened while another category was already loading. Finish
+        // the existing work first, then check the still-open item view once.
+        // Failed/denied/cooling-down requests never trigger a retry here.
+        if same && backoff.is_none() && matches!(self.mode, Mode::Price)
+            && !self.pricing.is_loading() && !job.req.feeds.contains(&crate::prices::LINEAGE_FEED)
+            && self.price_reference_feeds() == Some(&[crate::prices::LINEAGE_FEED])
+        {
+            self.request_prices(&[crate::prices::LINEAGE_FEED], false);
+            self.update_price_reference();
         }
     }
     unsafe fn release_scan_mouse(&mut self) {
@@ -1685,7 +1840,7 @@ impl App {
         });
         let feeds = price_flow::demand(&read);
         if count > 0 {
-            self.request_prices(feeds, false);
+            self.request_prices(&feeds, false);
         }
         let at = chrono::Utc::now()
             - chrono::Duration::from_std(job.started.elapsed()).unwrap_or_default();
@@ -1761,6 +1916,15 @@ impl App {
             format!("{shown}/{recognized} estimated · {basis} · {missing} unpriced")
         } else {
             format!("{shown}/{recognized} estimated · {basis}")
+        };
+        let suffix = match read {
+            Read::Ritual(r) if r.found.is_empty() && r.cells.is_empty() =>
+                "No estimates · icon data unavailable".to_owned(),
+            Read::Ritual(r) if r.cells.iter().any(|c|c.name.is_none()) =>
+                format!("{} estimated · {} unidentified · {} unpriced", shown,r.cells.iter().filter(|c|c.name.is_none()).count(),missing),
+            Read::Ritual(_) if !crate::ritual::geometry::templates_present() =>
+                format!("{suffix} · text only"),
+            _=>suffix,
         };
         (labels, crate::overlay::Header { at, pane: match read { Read::Ritual(r) => r.placement, _ => None }, caption: format!("{title} · {suffix}") })
     }
@@ -2123,9 +2287,7 @@ impl App {
         self.return_to = game;
         self.pending = None;
         KillTimer(self.root, TID);
-        let value = clipboard(self.root)
-            .ok_or("Clipboard unavailable. Try again.".to_string())
-            .and_then(|s| market::item(&s).map(|i| (i, s)));
+        let value = copied_item(clipboard(self.root));
         if GetForegroundWindow() != game || IsIconic(game) != 0 {
             self.log(crate::diagnostics::Event::PriceCheck { phase: "presentation_source_changed", count: 0 });
             return;
@@ -2195,6 +2357,10 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         PostQuitMessage(0);
         return 0;
     }
+    if msg==WM_MEASUREITEM && tools::list_id(wp as i32) && lp!=0{
+        (*(lp as *mut MEASUREITEMSTRUCT)).itemHeight=23*GetDpiForWindow(h).max(96)/96;
+        return 1;
+    }
     if msg == WM_MEASUREITEM
         && [
             price_ui::OFFER_ID,
@@ -2230,6 +2396,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             price_ui::draw_combo(row,SendMessageW(row.hwndItem,WM_GETFONT,0,0) as HFONT);
             return 1;
         }
+        if tools::paint_tool_list(row){return 1;}
         if row.CtlType == ODT_STATIC && row.CtlID as i32 == price_view::HEADERS {
             let _ = APP.with(|a| {
                 let g=a.try_borrow().ok()?;
@@ -2301,10 +2468,16 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return false;
         };
         match msg {
+            PUBLIC_CHECK_DONE => app.finish_public_check(),
             WM_COMMAND => app.command((wp & 65535) as i32, wp >> 16),
             PRICE => {
                 app.dismiss_labels_now();
                 app.start_copy(wp as u32);
+            }
+            n if (tools::FIRE..tools::FIRE+12).contains(&n)=>{
+                if !app.fixture && lp!=0 && lp as HWND==game_window() {
+                  app.fire_search((n-tools::FIRE) as usize)
+                }
             }
             SCAN => app.manual_scan(),
             HIDE_LABELS => app.scan_input_dismissal(wp),
@@ -2383,6 +2556,10 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             DISMISS_PRICE => app.dismiss_price_if_current(wp, GetForegroundWindow()),
             WM_CLOSE => {
+                if std::env::args().nth(1).as_deref()==Some("--review-item") {
+                    PostQuitMessage(0);
+                    return true;
+                }
                 let was_focused = GetForegroundWindow() == h;
                 app.price_generation = app.price_generation.wrapping_add(1);
                 app.price_presented = false;
@@ -2432,6 +2609,10 @@ pub fn run(
 ) -> Result<(), String> {
     run_inner(fixture, selftest, minimized, render, None, "price", false)
 }
+pub fn review_item(text:&str) -> Result<(),String> {
+    market::item(text)?;
+    run_inner(Some(text),false,false,None,None,"review-item",false)
+}
 unsafe fn selftest_window_surface(root: HWND) -> anyhow::Result<()> {
     use crate::window_surface::root_rect;
     use anyhow::{Context, ensure};
@@ -2446,6 +2627,7 @@ unsafe fn selftest_window_surface(root: HWND) -> anyhow::Result<()> {
     SendMessageW(root, tray::CALLBACK, 1, WM_LBUTTONUP as LPARAM);
     ensure!(IsWindowVisible(root) != 0 && GetWindowLongW(root, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0,
         "Explicit tray callback failed to show normal Home");
+    tools::native_clicks(root)?;
     APP.with(|a| -> anyhow::Result<()> {
         let mut a=a.borrow_mut();
         let app=a.as_mut().context("Animated root")?;
@@ -2531,12 +2713,25 @@ fn render_scene(scene: &str, scale: u32, path: &Path, visible: bool) -> Result<(
         "weapon",
         "price-empty",
         "price-stack",
+        "price-lineage", "price-lineage-unknown", "price-lineage-unrelated",
+        "price-astramentis",
+        "price-unique-font-spirit", "price-unique-idol-spirit", "price-unique-unknown-spirit",
+        "price-unique-snakepit",
+        "price-unique-aegis", "price-unique-aegis-unverified", "price-unique-agnar",
+        "price-unique-name-base", "price-unique-runemastered-name-base", "price-unique-new-exact-pair",
+        "price-unique-untradeable", "price-unique-penance",
         "price-gem",
         "price-tablet",
         "price-waystone",
         "price-svalinn",
         "price-sword",
         "ref-sable", "ref-sable-expanded", "ref-unique", "ref-craft", "ref-rare",
+        "ventor-summed-resists", "verified-signed-resists", "ambiguous-stat-sources",
+        "greentusk-local", "greentusk-parried-plural", "speed-global-gloves", "speed-global-ring",
+        "ventor-modifiers", "ventor-equal-rolls", "ventor-trade-review",
+        "tools-settings","tools-rules","tools-auto","tools-pull","tools-reset","tools-map","tools-warning","tools-find","tools-wealth","tools-wealth-public","tools-lots","tools-lots-full","tools-lots-error","tools-lots-loading","tools-offline",
+        "price-live-weapon","price-live-global","price-live-allres","price-live-affinity","price-live-vitae","price-live-full",
+        "rift-search-error", "rift-offer-error", "rift-no-matches", "rift-both-manual",
         "sable-criteria-before", "sable-criteria-active", "sable-offer-full", "sable-offer-partial", "sable-eye-full", "sable-eye-partial","sable-unmapped",
         "overlay-eye",
         "overlay31-sable-compare", "overlay31-narrow", "overlay31-readonly",
@@ -2580,6 +2775,38 @@ fn render_scene(scene: &str, scale: u32, path: &Path, visible: bool) -> Result<(
         "Item Class: One Hand Swords\nRarity: Rare\nHavoc Edge\nAncestral Sword\n--------\nPhysical Damage: 300-500\nAttacks per Second: 1.58\n--------\nItem Level: 81\n--------\n180% increased Physical Damage\nAdds 50 to 70 Physical Damage\n36% increased Attack Speed"
     } else if scene == "price-stack" {
         "Item Class: Stackable Currency\nRarity: Currency\nOrb of Chance\n--------\nStack Size: 7/20"
+    } else if scene == "price-lineage" {
+        "Item Class: Support Gems\nRarity: Gem\nDoedre's Undoing\n--------\nSupport, Curse\n--------\nSupports Curse Skills."
+    } else if scene == "price-lineage-unknown" {
+        "Item Class: Lineage Support Gems\nRarity: Gem\nDoedre's Unknown Fixture\n--------\nSupport, Curse\n--------\nSupports Curse Skills."
+    } else if scene == "price-lineage-unrelated" {
+        "Item Class: Skill Gems\nRarity: Gem\nDoedre's Undoing\n--------\nLevel: 19"
+    } else if scene == "price-astramentis" {
+        "Item Class: Amulets\nRarity: Unique\nAstramentis\nStellar Amulet\n--------\nRequires Level: 24\n--------\n+5 to all Attributes (implicit)\n--------\n{ Unique Modifier }\n+63(50–100) to all Attributes\n{ Unique Modifier }\n-4 Physical Damage taken from Attack Hits"
+    } else if scene == "price-unique-font-spirit" {
+        "Item Class: Sceptres\nRarity: Unique\nFont of Power\nOmen Sceptre\n--------\n{ Unique Modifier }\n45(30–50)% increased Spirit\n{ Unique Modifier }\n+45 to maximum Mana"
+    } else if scene == "price-unique-idol-spirit" {
+        "Item Class: Amulets\nRarity: Unique\nIdol of Uldurn\nCrimson Amulet\n--------\n{ Unique Modifier }\n13(10–15)% increased Spirit\n{ Unique Modifier }\nSkills have +1 to Limit"
+    } else if scene == "price-unique-unknown-spirit" {
+        "Item Class: Amulets\nRarity: Unique\nUnknown Candidate Fixture\nCrimson Amulet\n--------\n{ Unique Modifier }\n13% increased Spirit"
+    } else if scene == "price-unique-snakepit" {
+        "Item Class: Rings\nRarity: Unique\nSnakepit\nPearl Ring\n--------\n{ Unique Modifier }\nLeft ring slot: Projectiles from Spells cannot Chain\n{ Unique Modifier }\nRight ring slot: Projectiles from Spells Chain 1 times"
+    } else if scene == "price-unique-aegis" {
+        "Item Class: Shields\nRarity: Unique\nAegis Aurora\nDeified Crest Shield\n--------\n{ Unique Modifier }\nRecover Energy Shield equal to 2% of Armour over 4 seconds when you Block\n{ Unique Modifier }\n+5% to Maximum Cold Resistance"
+    } else if scene == "price-unique-aegis-unverified" {
+        "Item Class: Shields\nRarity: Unique\nAegis Aurora\nDeified Crest Shield\n--------\n{ Unique Modifier }\nRecover Energy Shield equal to 2% of Armour over 7 seconds when you Block"
+    } else if scene == "price-unique-agnar" {
+        "Item Class: Two Hand Swords\nRarity: Unique\nAgnar\nVampiric Longsword\n--------\n{ Unique Modifier }\n+7% to Critical Hit Chance\n{ Unique Modifier }\nLife Leech recovers based on your Cold damage as well as Physical damage"
+    } else if scene == "price-unique-name-base" {
+        "Item Class: Shields\nRarity: Unique\nSvalinn\nCrucible Tower Shield\n--------\n{ Unique Modifier }\nYou take 2% of damage from Blocked Hits\n{ Unique Modifier }\nThis is an unverified property for the fixture"
+    } else if scene == "price-unique-runemastered-name-base" {
+        "Item Class: Shields\nRarity: Unique\nSvalinn\nRunemastered Crucible Tower Shield\n--------\n{ Unique Modifier }\nYou take 2% of damage from Blocked Hits\n{ Unique Modifier }\nThis is an unverified property for the fixture"
+    } else if scene == "price-unique-new-exact-pair" {
+        "Item Class: Shields\nRarity: Unique\nSvalinn\nUnverified Tower Shield\n--------\n{ Unique Modifier }\nThis is an unverified property for the fixture"
+    } else if scene == "price-unique-untradeable" {
+        "Item Class: Shields\nRarity: Unique\nUntradeable Fixture\nCrucible Tower Shield\n--------\nCannot be traded"
+    } else if scene == "price-unique-penance" {
+        "Item Class: Crossbows\nRarity: Unique\nPenance\nConscripted Instrument\n--------\n{ Unique Modifier }\n275% increased Physical Damage\n{ Unique Modifier }\n40% increased Projectile Speed\n{ Unique Modifier }\n25% reduced Attack Speed\n{ Unique Modifier }\nYou can apply +12 Maximum Impales on targets\n{ Unique Modifier }\nInactive Ammunition Skills Overload a bolt every second\n{ Unique Modifier }\nEnemies killed with this Weapon explode, dealing 1% of their maximum Life as Physical Damage per Impale on them to targets within 2 metres"
     } else if scene == "price-gem" {
         "Item Class: Uncut Gems\nRarity: Currency\nUncut Skill Gem\n--------\nLevel: 19"
     } else if scene == "price-tablet" {
@@ -2591,7 +2818,7 @@ fn render_scene(scene: &str, scale: u32, path: &Path, visible: bool) -> Result<(
     } else if scene == "unidentified-diamond" {
         "Item Class: Jewels\nRarity: Unique\nDiamond\n--------\nUnidentified"
     } else if scene == "weapon" {
-        "Item Class: Crossbows\nRarity: Rare\nExample Crossbow\nSiege Crossbow\n--------\nPhysical Damage: 335-451\nCold Damage: 35-53\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.38\n--------\nItem Level: 82\n--------\n172% increased Physical Damage\nAdds 35 to 53 Cold Damage"
+        "Item Class: Crossbows\nRarity: Rare\nBehemoth Sever\nSiege Crossbow\n--------\nPhysical Damage: 335-451\nCold Damage: 35-53\nCritical Hit Chance: 5.00%\nAttacks per Second: 1.38\n--------\nItem Level: 82\n--------\n172% increased Physical Damage\nAdds 35 to 53 Cold Damage"
     } else if scene == "unique" {
         "Item Class: Rings\nRarity: Unique\nBlackheart\nIron Ring\n--------\nAdds 1 to 4 Physical Damage to Attacks\n--------\n+20 to maximum Life\n5% of Physical Attack Damage Leeched as Life"
     } else {
@@ -2622,6 +2849,11 @@ fn run_inner(
             return Err("Windows could not establish physical per-monitor coordinates.".into());
         }
         let harness = selftest || fixture.is_some();
+        let preview_item = scene=="review-item";
+        if !harness && ["AnimoriPoe42Review3","AnimoriPoe42FriendReview","AnimoriPoe42TradeReview","AnimoriPoeNative","AnimoriPoeNative42WithoutAuthor","AnimoriPoeReview46","AnimoriPoeReview47","AnimoriPoeReview48"]
+            .iter().any(|cls| !FindWindowW(w(cls).as_ptr(),null()).is_null()) {
+            return Err("Another Animori owns the game shortcuts. Close it before starting this preview.".into());
+        }
         let name = if harness {
             format!("Local\\AnimoriPoe.Fixture-{}", std::process::id())
         } else {
@@ -2647,7 +2879,9 @@ fn run_inner(
         let book = store.book().unwrap_or_default();
         let settings_valid = settings.is_ok();
         let ledger_valid = ledger.is_ok();
-        let settings = settings.unwrap_or_default();
+        let mut settings = settings.unwrap_or_default();
+        // Show the browser shortcut on first run. Opening a search always requires a user action.
+        if preview_item || (!harness && !store.data_dir().join("settings.json").exists()) { settings.anonymous_listings=true; }
         let ledger = ledger.unwrap_or_default();
         KEY_HIDEOUT.store(settings.hideout_shortcut, Ordering::Relaxed);
         if let Some(key) = parse_key(&settings.item_check_key) {
@@ -2709,6 +2943,9 @@ fn run_inner(
         } else {
             null_mut()
         };
+        if preview_item {
+            println!("review-item hook={} clipboard_listener={} fixture=false",!hook.is_null(),listener);
+        }
         let diag = (!harness).then(|| crate::diagnostics::Diagnostics::new(store.data_dir()));
         if let Some(d) = &diag {
             d.log(crate::diagnostics::Event::Started {
@@ -2740,7 +2977,10 @@ fn run_inner(
                 sheet: desk::Sheet::default(),
                 visible_rewards: Vec::new(),
                 advanced: false,
+                public_action: None,
+                public_check: None,
                 filter_ui: filter_panel::FiltersUi::default(),
+                tools: tools::Tools::load(store.data_dir(),harness),
                 store,
                 settings,
                 ledger,
@@ -2757,6 +2997,7 @@ fn run_inner(
                 return_to: null_mut(),
                 market: None,
                 market_cancel: None,
+                offer_error: None,
                 cursor: None,
                 offer_window: None,
                 offers: Vec::new(),
@@ -2780,7 +3021,7 @@ fn run_inner(
                 latest_scan: None,
                 diag,
                 book,
-                fixture: harness,
+                fixture: harness && !preview_item,
                 profile: Default::default(),
                 exact_base:false,
                 pinned_price:false,
@@ -2795,7 +3036,7 @@ fn run_inner(
             // taller synthetic desktop placed ListBox pixels off monitor
             // under PrintWindow, which did not test the real placement path.
             if render.is_some()&&(scene.starts_with("price")||scene.starts_with("oro")
-                ||scene.starts_with("overlay31-")||matches!(scene,"weapon"|"unique"|"rare-compact")){
+                ||scene.starts_with("overlay31-")||scene.starts_with("rift-")||scene.starts_with("ventor-")||scene.starts_with("greentusk-")||scene.starts_with("speed-global-")||scene=="verified-signed-resists"||scene=="ambiguous-stat-sources"||matches!(scene,"weapon"|"unique"|"rare-compact")){
                 app.fixture_work_area=Some(RECT{ left:0,top:0,right:1920,bottom:1040 });
             }
             if let Some((i, s)) = fixture.and_then(|s| market::item(s).ok().map(|i| (i, s))) {
@@ -2813,6 +3054,9 @@ fn run_inner(
                 let mut guard = a.borrow_mut();
                 let app = guard.as_mut().unwrap();
                 match scene {
+                    scene if scene.starts_with("tools-") => {
+                        if let Err(e)=app.tool_proof(scene){eprintln!("Native tools proof: {e:#}");return false;}
+                    }
                     "home" | "scan" => {
                         app.sheet = desk::Sheet::sample();
                         app.home();
@@ -2886,7 +3130,7 @@ fn run_inner(
                             return false;
                         }
                         if scene=="oro-inline"{
-                            let Some(idx)=app.tooltip.iter().position(|m|m.text=="17% increased Attack Speed") else{return false;};
+                            let Some(idx)=app.tooltip.iter().position(|m|m.index.is_some_and(|i|app.filters[i].id=="explicit.stat_210067635" && app.filters[i].roll==Some(17.))) else{return false;};
                             app.toggle_tooltip(idx,true);
                         }
                     }
@@ -2943,6 +3187,47 @@ fn run_inner(
                             eprintln!("Read-only mod regression: {e:#}");return false;
                         }
                     }
+                    "ventor-summed-resists"|"verified-signed-resists"|"ambiguous-stat-sources" => {
+                        if let Err(e)=app.resistance_schema_proof(scene) {
+                            eprintln!("Verified resistance proof: {e:#}"); return false;
+                        }
+                    }
+                    "greentusk-local"|"greentusk-parried-plural"|"speed-global-gloves"|"speed-global-ring" => {
+                        if let Err(e)=app.source_aware_speed_proof(scene) {
+                            eprintln!("Source-aware speed proof: {e:#}"); return false;
+                        }
+                    }
+                    scene if scene.starts_with("price-live-") => {
+                        if let Err(e)=app.review_case(scene) {eprintln!("Review: {e}");return false;}
+                    }
+                    "ventor-trade-review" => {
+                        if !app.fixture {return false;}
+                        let item_text="Item Class: Rings\nRarity: Unique\nVentor's Gamble\nGold Ring\n--------\nItem Level: 82\n--------\n+15 to Spirit\n+31% to Fire Resistance\n+38% to Cold Resistance\n+17% to Lightning Resistance";
+                        let Ok(item)=market::item(item_text) else{return false;};
+                        app.item_view(item,item_text);
+                        app.command(price_view::CLEAR_ITEM_FILTERS,0);
+                        let Some(row)=app.tooltip.iter().position(|r|r.index.is_some_and(|i|app.filters[i].id=="explicit.stat_3372524247")) else{return false;};
+                        app.toggle_tooltip(row,false);
+                        app.toggle_tooltip(row,true);
+                        show(app.c.range_min,"10");show(app.c.range_max,"40");
+                        let Ok(link)=app.current_trade_link() else{return false;};
+                        app.command(BOPEN,0);
+                        if !window_text(app.c.status).contains("browser not opened") {return false;}
+                        app.save_range_fields();
+                        app.rebuild_price(true);
+                        if app.current_trade_link().as_deref()!=Ok(link.as_str()) {return false;}
+                        println!("Trade button handler, no external browser. Restored identical URL {link}");
+                    }
+                    "ventor-modifiers"|"ventor-equal-rolls" => {
+                        if let Err(e)=app.ventor_filters_proof(scene=="ventor-equal-rolls") {
+                            eprintln!("Ventor modifier proof: {e:#}"); return false;
+                        }
+                    }
+                    "rift-search-error"|"rift-offer-error"|"rift-no-matches"|"rift-both-manual" => {
+                        if let Err(e)=app.rift_reply_fixture(scene) {
+                            eprintln!("Rift search proof: {e:#}"); return false;
+                        }
+                    }
                     "sable-criteria-before"|"sable-criteria-active"|"sable-offer-full"|"sable-offer-partial"|"sable-eye-full"|"sable-eye-partial" => {
                         if let Err(e)=app.sable_live_regression(scene) {
                             eprintln!("Sable live regression: {e:#}"); return false;
@@ -2954,7 +3239,7 @@ fn run_inner(
                         }
                     }
                     "overlay-actions" => {
-                        if let Err(error) = app.verify_overlay_actions() {
+                        if let Err(error) = tactile::verify_fixture(app.root).and_then(|_| app.verify_overlay_actions()) {
                             eprintln!("Evaluate interaction proof: {error:#}"); return false;
                         }
                     }
@@ -2974,6 +3259,42 @@ fn run_inner(
                     "price-stack" => {
                         if let Err(error)=app.verify_stack() {
                             eprintln!("Stack check: {error:#}"); return false;
+                        }
+                    }
+                    "price-lineage" | "price-lineage-unknown" | "price-lineage-unrelated" => {
+                        if let Err(error) = app.verify_lineage(scene) {
+                            eprintln!("Lineage check: {error:#}"); return false;
+                        }
+                    }
+                    "price-astramentis" => {
+                        if let Err(error) = app.verify_astramentis() {
+                            eprintln!("Astramentis check: {error:#}"); return false;
+                        }
+                    }
+                    "price-unique-font-spirit" | "price-unique-idol-spirit" | "price-unique-unknown-spirit" => {
+                        if let Err(error) = app.verify_unique_spirit_identity(scene) {
+                            eprintln!("Scoped unique modifiers: {error:#}"); return false;
+                        }
+                    }
+                    "price-unique-snakepit" => {
+                        if let Err(error) = app.verify_snakepit() {
+                            eprintln!("Snakepit exact trade modifiers: {error:#}"); return false;
+                        }
+                    }
+                    "price-unique-aegis" | "price-unique-aegis-unverified" | "price-unique-agnar" => {
+                        if let Err(error) = app.verify_current_unique_proof(scene) {
+                            eprintln!("Current unique proof: {error:#}"); return false;
+                        }
+                    }
+                    "price-unique-name-base" | "price-unique-runemastered-name-base" |
+                    "price-unique-new-exact-pair" | "price-unique-untradeable" => {
+                        if let Err(error) = app.verify_unique_browser_fallback(scene) {
+                            eprintln!("Exact unique fallback proof: {error:#}"); return false;
+                        }
+                    }
+                    "price-unique-penance" => {
+                        if let Err(error) = app.verify_penance_mods() {
+                            eprintln!("Penance exact unique proof: {error:#}"); return false;
                         }
                     }
                     "price-gem" | "price-waystone" | "price-tablet" => {
@@ -3070,30 +3391,30 @@ fn run_inner(
                 let mut samples = Vec::new();
                 for _ in 0..20 {
                     let start = Instant::now();
-                    let Ok(item) = market::item(&raw) else { eprintln!("UI verification line {}", line!()); return false; };
+                    let Ok(item) = market::item(&raw) else { return false; };
                     app.item_view(item, &raw);
-                    if app.current_query().is_err() { eprintln!("UI verification line {}", line!()); return false; }
+                    if app.current_query().is_err() { return false; }
                     samples.push(start.elapsed().as_secs_f64() * 1e3);
                 }
                 samples.sort_by(f64::total_cmp);
                 println!("Warm parse + hidden Price Check window + query: median {:.2} ms, p95 {:.2} ms (n=20); no capture, render or network",
                     (samples[9] + samples[10]) * 0.5, samples[18]);
                 if app.filters.len()<3 || app.expanded_body || app.range_edit.is_some(){
-                    eprintln!("UI verification line {}", line!()); return false;
+                    return false;
                 }
                 let Some(index) = app
                     .filters
                     .iter()
                     .position(|f| f.id == "pseudo.pseudo_total_elemental_resistance")
                 else {
-                    eprintln!("UI verification line {}", line!()); return false;
+                    return false;
                 };
-                let Some(row)=app.tooltip.iter().position(|t|t.index==Some(index))else{eprintln!("UI verification line {}", line!()); return false;};
+                let Some(row)=app.tooltip.iter().position(|t|t.index==Some(index))else{return false;};
                 app.toggle_tooltip(row,true);
                 let write=|a:&App,l:&str,h:&str|{show(a.c.range_min,l);show(a.c.range_max,h);};
                 write(app,"85","100");
                 let Ok(q) = app.current_query() else {
-                    eprintln!("UI verification line {}", line!()); return false;
+                    return false;
                 };
                 if q["query"]["stats"][0]["filters"]
                     .as_array()
@@ -3104,17 +3425,17 @@ fn run_inner(
                         })
                     })
                 {
-                    eprintln!("UI verification line {}", line!()); return false;
+                    return false;
                 }
                 app.command(price_view::ITEM_PRESET,0);
-                if !app.current_query().is_ok_and(|q|q["query"]["type"]=="Gold Ring"){eprintln!("UI verification line {}", line!()); return false;}
+                if !app.current_query().is_ok_and(|q|q["query"]["type"]=="Gold Ring"){return false;}
                 app.command(price_view::ITEM_PRESET,0);
                 if !app.current_query().is_ok_and(|q|q["query"]["type"].is_null()
-                    && q["query"]["stats"][0]["filters"].as_array().is_some_and(|v|v.iter().any(|f|f["id"]=="pseudo.pseudo_total_elemental_resistance" && f["value"]["min"]==85))){eprintln!("UI verification line {}", line!()); return false;}
-                let Some(row)=app.tooltip.iter().position(|t|t.index==Some(index))else{eprintln!("UI verification line {}", line!()); return false;};
+                    && q["query"]["stats"][0]["filters"].as_array().is_some_and(|v|v.iter().any(|f|f["id"]=="pseudo.pseudo_total_elemental_resistance" && f["value"]["min"]==85))){return false;}
+                let Some(row)=app.tooltip.iter().position(|t|t.index==Some(index))else{return false;};
                 app.toggle_tooltip(row,true);
                 write(app,"101","100");
-                if app.current_query().is_ok(){eprintln!("UI verification line {}", line!()); return false;}
+                if app.current_query().is_ok(){return false;}
                 write(app,"85","100");
                 let mut l: RECT = std::mem::zeroed();
                 let mut r: RECT = std::mem::zeroed();
@@ -3127,83 +3448,83 @@ fn run_inner(
                     || app.tooltip.iter().any(|r|r.text.starts_with("Item Class:"))
                     || !((l.left-r.left).abs()<4 && l.right<=f.left && f.top>=l.top && f.bottom<=l.bottom+3 && f.bottom<r.top && r.bottom-r.top>=app.sp(24)*4)
                 {
-                    eprintln!("UI verification line {}", line!()); return false;
+                    return false;
                 }
                 app.command(SHOW_DETAILS,0);
-                if !window_text(app.c.details).contains("Item Class:"){eprintln!("UI verification line {}", line!()); return false;}
+                if !window_text(app.c.details).contains("Item Class:"){return false;}
                 app.command(SHOW_DETAILS,0);
                 // Explicit opt-in is persisted, but neither click performs a request.
                 app.settings.anonymous_listings=false;
                 app.live_offer_opt_in();
-                if !app.offer_opt_in_pending || app.settings.anonymous_listings || app.market.is_some(){eprintln!("UI verification line {}", line!()); return false;}
+                if !app.offer_opt_in_pending || app.settings.anonymous_listings || app.market.is_some(){return false;}
                 app.live_offer_opt_in();
-                if app.offer_opt_in_pending || !app.store.settings().is_ok_and(|s|s.anonymous_listings) || app.market.is_some(){eprintln!("UI verification line {}", line!()); return false;}
+                if app.offer_opt_in_pending || !app.store.settings().is_ok_and(|s|s.anonymous_listings) || app.market.is_some(){return false;}
                 write(app,"101","100");
                 app.command(BCHECK, 0);
-                if !app.offers.is_empty(){eprintln!("UI verification line {}", line!()); return false;}
+                if !app.offers.is_empty(){return false;}
                 write(app,"85","100");
                 app.command(BCHECK, 0);
                 if SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=3 || !app.expanded_body {
-                    eprintln!("UI verification line {}", line!()); return false;
+                    return false;
                 }
                 let original=SendMessageW(app.c.table,LB_GETCOUNT,0,0);
                 let original_top=SendMessageW(app.c.table,LB_GETTOPINDEX,0,0);
                 app.command(price_view::PRICE_ADVANCED,0);
-                if !app.price_advanced || app.verify_compact_geometry().is_err() {eprintln!("UI verification line {}", line!()); return false;}
+                if !app.price_advanced || app.verify_compact_geometry().is_err() {return false;}
                 app.price_escape();
                 if app.price_advanced || app.verify_compact_geometry().is_err()
                     || SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=original
-                    || SendMessageW(app.c.table,LB_GETTOPINDEX,0,0)!=original_top {eprintln!("UI verification line {}", line!()); return false;}
+                    || SendMessageW(app.c.table,LB_GETTOPINDEX,0,0)!=original_top {return false;}
                 app.show_selected_offer(false);
                 if app.full_offer != Some(0) || !window_text(app.c.details).contains("+52% to Cold Resistance")
-                    || SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=original {eprintln!("UI verification line {}", line!()); return false;}
+                    || SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=original {return false;}
                 app.price_escape();
-                if app.full_offer.is_some() || !app.tooltip.iter().any(|l|l.text=="+45% to Cold Resistance"){eprintln!("UI verification line {}", line!()); return false;}
+                if app.full_offer.is_some() || !app.tooltip.iter().any(|l|l.text=="+45% to Cold Resistance"){return false;}
                 app.command(MORE_OFFERS,0);
-                if SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=5 || app.cursor.is_some(){eprintln!("UI verification line {}", line!()); return false;}
+                if SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=5 || app.cursor.is_some(){return false;}
                 SendMessageW(app.c.purchase,CB_SETCURSEL,1,0);
                 app.command(price_view::PURCHASE,CBN_SELCHANGE as usize);
-                if !app.current_query().is_ok_and(|q|q["query"]["status"]["option"]=="available"){eprintln!("UI verification line {}", line!()); return false;}
+                if !app.current_query().is_ok_and(|q|q["query"]["status"]["option"]=="available"){return false;}
                 SendMessageW(app.c.purchase,CB_SETCURSEL,0,0);
                 app.command(price_view::PURCHASE,CBN_SELCHANGE as usize);
-                if !app.current_query().is_ok_and(|q|q["query"]["status"]["option"]=="securable"){eprintln!("UI verification line {}", line!()); return false;}
+                if !app.current_query().is_ok_and(|q|q["query"]["status"]["option"]=="securable"){return false;}
                 SendMessageW(app.c.currency,CB_SETCURSEL,3,0);
                 app.command(price_view::CURRENCY,CBN_SELCHANGE as usize);
                 app.command(BCHECK,0);
-                if app.offers.is_empty() || app.offers.iter().any(|o|o.currency!="chaos") {eprintln!("UI verification line {}", line!()); return false;}
+                if app.offers.is_empty() || app.offers.iter().any(|o|o.currency!="chaos") {return false;}
                 SendMessageW(app.c.listed,CB_SETCURSEL,1,0);
                 app.command(price_view::LISTED,CBN_SELCHANGE as usize);
                 if app.cursor.is_some() || app.market.is_some() || !app.offers.is_empty()
                     || !app.current_query().is_ok_and(|q|q["query"]["filters"]["trade_filters"]["filters"]["indexed"]["option"]=="1day"){
-                    eprintln!("UI verification line {}", line!()); return false;
+                    return false;
                 }
                 app.command(price_view::SELLERS,0);
                 if !app.current_query().is_ok_and(|q|q["query"]["filters"]["trade_filters"]["filters"]["collapse"]["option"]=="true"){
-                    eprintln!("UI verification line {}", line!()); return false;
+                    return false;
                 }
                 if let Err(e) = app.verify_price_recovery() {
                     eprintln!("Filter recovery and tray proof: {e:#}");
-                    eprintln!("UI verification line {}", line!()); return false;
+                    return false;
                 }
                 app.command(PRESET_CLEAR,0);
                 if SendMessageW(app.c.table,LB_GETCOUNT,0,0)!=0 || !app.offers.is_empty()||app.expanded_body {
-                    eprintln!("UI verification line {}", line!()); return false;
+                    return false;
                 }
                 app.command(PRESET_EXACT,0);
                 let item=market::item(price_view::ORO_SAMPLE).expect("Oro fixture");
                 app.item_view(item,price_view::ORO_SAMPLE);
                 if let Err(error)=app.oro_fixture(false){
                     eprintln!("Unique tooltip/editor proof: {error:#}");
-                    eprintln!("UI verification line {}", line!()); return false;
+                    return false;
                 }
                 if let Err(error) = app.long_offer_fixture(true) {
                     eprintln!("Long offer native geometry: {error}");
-                    eprintln!("UI verification line {}", line!()); return false;
+                    return false;
                 }
                 app.command(UI_MODE,0);
-                if !matches!(app.mode,Mode::Home) || app.c.table.is_null(){eprintln!("UI verification line {}", line!()); return false;}
+                if !matches!(app.mode,Mode::Home) || app.c.table.is_null(){return false;}
                 app.command(BSETTINGS,0);
-                if !matches!(app.mode,Mode::Settings){eprintln!("UI verification line {}", line!()); return false;}
+                if !matches!(app.mode,Mode::Settings){return false;}
                 show(app.c.b,"Alt+Q");
                 show(app.c.d,"Alt+W");
                 show(app.c.floor,"3");
@@ -3212,40 +3533,40 @@ fn run_inner(
                 app.command(BADVANCED, 0);
                 app.command(BADVANCED, 0);
                 if SendMessageW(app.c.c, BM_GETCHECK, 0, 0) != 0 || !app.settings.anonymous_listings {
-                    eprintln!("Advanced toggles lost the live-offers draft or saved it prematurely"); eprintln!("UI verification line {}", line!()); return false;
+                    eprintln!("Advanced toggles lost the live-offers draft or saved it prematurely"); return false;
                 }
                 app.command(BADVANCED, 0);
                 app.command(BSAVE,0);
-                let Ok(persisted)=app.store.settings()else{eprintln!("UI verification line {}", line!()); return false;};
+                let Ok(persisted)=app.store.settings()else{return false;};
                 if persisted.anonymous_listings || persisted.item_check_key!="Alt+Q" || persisted.toggle_key!="Alt+W" || persisted.overlay_floor!=3.0 {
                     eprintln!("Settings round trip: {} {} {} ({})",persisted.item_check_key,persisted.toggle_key,persisted.overlay_floor,window_text(app.c.status));
-                    eprintln!("UI verification line {}", line!()); return false;
+                    return false;
                 }
                 if let Err(e) = app.filters_fixture_test() {
-                    eprintln!("Filters UI fixture: {e:#}");eprintln!("UI verification line {}", line!()); return false;
+                    eprintln!("Filters UI fixture: {e:#}");return false;
                 }
                 app.command(BTN_MODE,0);
-                if !matches!(app.mode,Mode::Farm)||app.c.table.is_null(){eprintln!("UI verification line {}", line!()); return false;}
+                if !matches!(app.mode,Mode::Farm)||app.c.table.is_null(){return false;}
                 show(app.c.b,"40");
                 app.command(BSAVE,0);
-                if app.ledger.active.is_none(){eprintln!("UI verification line {}", line!()); return false;}
+                if app.ledger.active.is_none(){return false;}
                 app.book.league=app.settings.league().into();
                 app.book.source_at=Some(chrono::Utc::now());
-                if app.book.exchange(&json!({"core":{"primary":"chaos","rates":{}},"items":[{"id":"ex","name":"Exalted Orb"}],"lines":[{"id":"ex","primaryValue":5}]})).is_err(){eprintln!("UI verification line {}", line!()); return false;}
+                if app.book.exchange(&json!({"core":{"primary":"chaos","rates":{}},"items":[{"id":"ex","name":"Exalted Orb"}],"lines":[{"id":"ex","primaryValue":5}]})).is_err(){return false;}
                 show(app.c.reward_name,"Exalted Orb");
                 show(app.c.reward_qty,"10");
                 app.command(BQUOTE,0);
-                if checked_number(&window_text(app.c.c))!=Some(50.0){eprintln!("UI verification line {}", line!()); return false;}
+                if checked_number(&window_text(app.c.c))!=Some(50.0){return false;}
                 show(app.c.d,"42");
                 app.command(UI_MODE,0);
                 app.tray_action(tray::JOURNAL);
                 if checked_number(&window_text(app.c.c)) != Some(50.0)
                     || window_text(app.c.d) != "42" || window_text(app.c.b) != "40" {
-                    eprintln!("Active run lost its draft during a tray round-trip"); eprintln!("UI verification line {}", line!()); return false;
+                    eprintln!("Active run lost its draft during a tray round-trip"); return false;
                 }
                 app.command(BSAVE,0);
-                let Ok(ledger)=app.store.ledger()else{eprintln!("UI verification line {}", line!()); return false;};
-                if ledger.active.is_some() || ledger.runs.len()!=1 || ledger.runs[0].cash()!=Some(2.0){eprintln!("UI verification line {}", line!()); return false;}
+                let Ok(ledger)=app.store.ledger()else{return false;};
+                if ledger.active.is_some() || ledger.runs.len()!=1 || ledger.runs[0].cash()!=Some(2.0){return false;}
                 SendMessageW(app.c.table,LB_SETCURSEL,0,0);
                 app.command(FARM_ROWS,1);
                 show(app.c.sale_edit,"45");
@@ -3286,7 +3607,13 @@ fn run_inner(
             }
             panels_ok && show_ok && settings_ok && journal_ok && exited
         } else {
-            APP.with(|a| a.borrow_mut().as_mut().unwrap().enter_idle(fixture.is_some() && !minimized));
+            // Do not interrupt a player while reviewing a saved clipboard example.
+            if preview_item && !game_window().is_null() {
+                eprintln!("Review paused. Path of Exile 2 is foreground. No input was sent.");
+                PostQuitMessage(0);
+            } else {
+                APP.with(|a| a.borrow_mut().as_mut().unwrap().enter_idle(fixture.is_some() && !minimized));
+            }
             let mut m: MSG = std::mem::zeroed();
             while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
                 if m.message == WM_KEYDOWN && m.wParam == VK_RETURN as usize
@@ -3294,7 +3621,7 @@ fn run_inner(
                     // Offer rows and explicit non-search footer actions retain
                     // their keyboard activation. Enter cannot opt a user in.
                     && (GetKeyState(VK_CONTROL as i32) < 0 || !matches!(GetDlgCtrlID(m.hwnd),
-                        price_ui::OFFER_ID | BOPEN | MORE_OFFERS | BCLOSE | OFFER_DETAILS))
+                        price_ui::OFFER_ID | BOPEN | price_view::NAME_BASE_TRADE | MORE_OFFERS | BCLOSE | OFFER_DETAILS))
                     && GetKeyState(VK_SHIFT as i32) >= 0 && GetForegroundWindow() == h
                     && (m.hwnd == h || IsChild(h, m.hwnd) != 0)
                     && APP.with(|a| a.borrow_mut().as_mut()

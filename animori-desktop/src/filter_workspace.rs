@@ -2,6 +2,12 @@
 mod sources;
 #[path = "filter_tiers.rs"]
 mod tiers;
+
+/// Retain only annotations the shipped editor recognizes. These IDs carry
+/// forward personal overrides without exposing any online cache comments.
+pub(crate) fn validated_tier_comment(comment: &str) -> Option<String> {
+    tiers::tier_id(comment).map(|label| format!("tier: {label}"))
+}
 pub use sources::{SourceEntry, SourceScan, list_source_filters};
 #[allow(unused_imports)]
 pub use tiers::TierRow;

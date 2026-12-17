@@ -547,3 +547,9 @@ licenses or rights of the code and assets listed above.
 ## Animori Poe native Rust source preview
 
 This public source-only configuration contains no listed game art, fonts, extracted catalogue, trained game-recognition model, game screenshots, live trade fixtures, or upstream dependency binaries. The package/legacy attribution above is retained to distinguish the code ancestry from material distributed only in other programs. The Price Check changes were implemented independently after reviewing Kvan7/Exiled-Exchange-2 v1.0.101, upstream MIT copyright 2020 Alexander Drozdov; no source files, dependency/runtime assets or databases were copied from it.
+
+## Public preview 50
+
+[Sidekick-Poe/Sidekick v2026.12.6](https://github.com/Sidekick-Poe/Sidekick/tree/v2026.12.6/src) (MIT, copyright 2020 Dominique Alexandre) served as a feature and workflow reference. The new price controls, modifier rules, Waystone warnings, saved searches and manual Wealth Tracker use an independent Rust implementation. No Sidekick code, artwork, executable or data files are included.
+
+The lookup files in this preview are functional metadata for public PoE 2 Trade identifiers and poe.ninja categories. They contain type names, unique name/base relationships, category keys, modifier identifiers, hashes of normalized captions and numeric matching information. They contain no item artwork, private recognition data, account inventory, seller listings or official service credentials. Game terms and data remain the property of their respective owners. The optional Sound Pack has a separate distribution and notice.

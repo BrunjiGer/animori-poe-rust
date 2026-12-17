@@ -11,6 +11,7 @@ distribution-fixture = []
 [dependencies]
 animori-filter = { path = "../animori-filter" }
 anyhow = "1"
+regex = "1"
 tempfile = "3"
 animori-market = { path = "../animori-market" }
 serde = { version = "1", features = ["derive"] }

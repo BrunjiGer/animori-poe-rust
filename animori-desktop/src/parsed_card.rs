@@ -57,22 +57,43 @@ pub fn build(item: &Value, full: &str) -> Card {
         }
     }
 
-    let mut past_header = false;
+    let separator = |s: &str| s.len() >= 4 && s.bytes().all(|b| b == b'-');
+    // An unfamiliar unique line may be a modifier even without a known
+    // search ID. Preserve it inside a proven modifier block.
+    let mut modifier_blocks = std::collections::HashSet::new();
+    if item["Unique"] == true {
+        let anchors: std::collections::HashSet<_> = mods.iter()
+            .filter(|m| m["Id"].as_str().is_some_and(|id| id.contains(".stat_")))
+            .chain(item["BlockedMods"].as_array().into_iter().flatten())
+            .filter_map(|m| m["Actual"].as_str().map(str::trim))
+            .collect();
+        let mut group = 0;
+        for line in full.lines().take(200).map(str::trim) {
+            if separator(line) { group += 1; }
+            else if group > 0 && (anchors.contains(line)
+                || (line.starts_with('{') && line.ends_with('}') && line.contains(" Modifier")))
+            {
+                modifier_blocks.insert(group);
+            }
+        }
+    }
+    let mut group = 0;
     for line in full
         .lines()
         .take(200)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if line.len() >= 4 && line.bytes().all(|b| b == b'-') {
-            past_header = true;
+        if separator(line) {
+            group += 1;
             continue;
         }
         if line == "Corrupted" {
             card.corrupted = true;
             continue;
         }
-        if !past_header || line.starts_with('{') {
+        if matches!(line,"Untradeable" | "Cannot be traded") { continue; }
+        if group == 0 || line.starts_with('{') {
             continue;
         }
         let property = line.split_once(':').is_some_and(|(key, _)| {
@@ -119,7 +140,7 @@ pub fn build(item: &Value, full: &str) -> Card {
             .as_bytes()
             .first()
             .is_some_and(|b| matches!(b, b'+' | b'-' | b'0'..=b'9'))
-            || matches!(line,"Bejewelled" | "Bejeweled" | "Modifiable" | "Not enhanced")
+            || matches!(line,"Bejewelled" | "Bejeweled" | "Modifiable" | "Not Cultivated Vaal Unique")
             || [
                 "Adds ",
                 "Gain ",
@@ -150,7 +171,7 @@ pub fn build(item: &Value, full: &str) -> Card {
             .any(|prefix| line.starts_with(prefix));
         let target = if property {
             &mut card.properties
-        } else if actual_mod || recognized_mod {
+        } else if actual_mod || recognized_mod || modifier_blocks.contains(&group) {
             &mut card.modifiers
         } else {
             continue;
@@ -169,10 +190,10 @@ mod tests {
 
     #[test]
     fn compact_weapon_uses_canonical_dps_and_keeps_tooltip_order() {
-        let raw = "Item Class: Crossbows\r\nRarity: Rare\r\nExample Crossbow\r\nExtravagant Crossbow\r\n--------\r\nPhysical Damage: 335–451\r\nCold Damage: 35–53\r\nAttacks per Second: 1.38\r\n--------\r\nItem Level: 82\r\n--------\r\nAdds 35 to 53 Cold Damage\r\n+3 to Level of all Projectile Skills\r\nCorrupted";
+        let raw = "Item Class: Crossbows\r\nRarity: Rare\r\nBehemoth Sever\r\nExtravagant Crossbow\r\n--------\r\nPhysical Damage: 335–451\r\nCold Damage: 35–53\r\nAttacks per Second: 1.38\r\n--------\r\nItem Level: 82\r\n--------\r\nAdds 35 to 53 Cold Damage\r\n+3 to Level of all Projectile Skills\r\nCorrupted";
         let item = animori_market::request(json!({"op":"parse","text":raw})).unwrap();
         let card = build(&item, raw);
-        assert_eq!(card.title, "Example Crossbow");
+        assert_eq!(card.title, "Behemoth Sever");
         assert_eq!(card.subtitle, "Extravagant Crossbow");
         assert_eq!(card.rarity, "RARE ITEM");
         assert_eq!(
@@ -204,5 +225,14 @@ mod tests {
         assert!(card.subtitle.is_empty() && card.modifiers.is_empty());
         assert_eq!(card.properties, ["Stack Size: 1/20"]);
         assert!(!card.corrupted);
+    }
+
+    #[test]
+    fn unknown_unique_affixes_remain_visible_without_treating_flavour_as_a_mod() {
+        let raw = "Item Class: Rings\nRarity: Unique\nTest\nGold Ring\n--------\nKnown mod\nExact unfamiliar line\n--------\n{ Unknown Modifier }\nAnother unfamiliar line\n--------\nUnrelated flavour text";
+        let card = build(&json!({"Unique":true,"Base":"Gold Ring","Name":"Test","Mods":[
+            {"Id":"explicit.stat_123","Actual":"Known mod"}
+        ]}), raw);
+        assert_eq!(card.modifiers, ["Known mod", "Exact unfamiliar line", "Another unfamiliar line"]);
     }
 }

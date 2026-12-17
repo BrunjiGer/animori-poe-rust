@@ -1,13 +1,13 @@
 
 param(
-  [ValidatePattern('^v1\.9\.0-preview\.[1-9][0-9]{0,8}$')][string] $Tag = 'v1.9.0-preview.22',
+  [ValidatePattern('^v1\.9\.0-preview\.[1-9][0-9]{0,8}$')][string] $Tag = 'v1.9.0-preview.50',
   [Parameter(Mandatory)][string] $Output,
   [switch] $Offline
 )
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath (Split-Path $PSScriptRoot)
 $original = @{}
-foreach ($n in @('ANIMORI_RELEASE_TAG','ANIMORI_SETUP_EMBED','ANIMORI_EMBED_SHA256')) {
+foreach ($n in @('ANIMORI_RELEASE_TAG','ANIMORI_SETUP_EMBED','ANIMORI_EMBED_SHA256','CARGO_ENCODED_RUSTFLAGS')) {
   $original[$n] = [Environment]::GetEnvironmentVariable($n, 'Process')
 }
 try {
@@ -19,6 +19,27 @@ try {
   if ($Offline) { $rust += '--offline' }
   $targetRoot = if ($env:CARGO_TARGET_DIR) {[IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, (Get-Location).Path)} else {(Join-Path (Get-Location) 'target')}
   $target = Join-Path $targetRoot "$targetTriple/release"
+  # Rust retains source locations for panic diagnostics even in stripped release builds.
+  # Keep the checkout and the build account out of the published Windows binaries.
+  $sep = [char]31
+  $flags = @()
+  if ($env:CARGO_ENCODED_RUSTFLAGS) {
+    $flags += $env:CARGO_ENCODED_RUSTFLAGS.Split($sep)
+  } elseif ($env:RUSTFLAGS) {
+    $flags += $env:RUSTFLAGS.Trim() -split '\s+'
+  }
+  foreach ($pair in @(
+    @{ Path = $env:USERPROFILE; Replacement = '/build/home' }
+    @{ Path = $env:CARGO_HOME; Replacement = '/build/cargo' }
+    @{ Path = $targetRoot; Replacement = '/build/target' }
+    @{ Path = (Get-Location).Path; Replacement = '/build/animori' }
+  )) {
+    if ($pair.Path) {
+      $prefix = [IO.Path]::GetFullPath($pair.Path)
+      $flags += "--remap-path-prefix=$prefix=$($pair.Replacement)"
+    }
+  }
+  $env:CARGO_ENCODED_RUSTFLAGS = $flags -join $sep
   $env:ANIMORI_RELEASE_TAG = $Tag
   Remove-Item Env:ANIMORI_SETUP_EMBED,Env:ANIMORI_EMBED_SHA256 -ErrorAction SilentlyContinue
   & cargo build @rust --bin animori-desktop

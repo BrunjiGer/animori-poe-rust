@@ -56,9 +56,12 @@ pub struct Stash {
     pub names: Vec<String>,
     pub cells: Vec<crate::ritual_model::Cell>,
 }
-pub(crate) fn root() -> Option<PathBuf> {
-    let p = PathBuf::from(std::env::var_os("ANIMORI_LOCAL_RECOGNITION")?);
-    (p.is_absolute() && p.is_dir()).then_some(p)
+pub(crate) fn root() -> PathBuf {
+    // Never search a caller's current working directory, a game folder, or an author profile.
+    std::env::var_os("ANIMORI_LOCAL_RECOGNITION").map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(|p|p.join("recognition"))))
+        .unwrap_or_else(|| PathBuf::from(r"\\.\NUL"))
 }
 fn initialize(root: &Path) -> Option<Templates> {
     let config = std::fs::read(root.join("stash-tabs.json")).ok()?;
@@ -172,7 +175,7 @@ fn present(s: &Shot, slot: &Slot, scale: f64, dy: i32) -> bool {
     ground * 20 >= n && bright * 20 > all
 }
 pub fn identify(s: &Shot) -> Option<Stash> {
-    let t = TEMPLATES.get_or_init(|| initialize(&root()?)).as_ref()?;
+    let t = TEMPLATES.get_or_init(|| initialize(&root())).as_ref()?;
     let scale = s.height as f64 / 1440.0;
     let a = &t.area;
     if (a.x + a.width) as f64 * scale > s.width as f64

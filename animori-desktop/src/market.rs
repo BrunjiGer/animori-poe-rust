@@ -1,19 +1,33 @@
-use std::sync::Arc;
 pub use animori_market::{ListingAge, ListingCurrency, ListingOptions, ListingStatus};
 use chrono::{DateTime, Utc};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::StatusCode;
+use reqwest::{
+    StatusCode,
+    blocking::Response,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    io::Read,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-const ORIGIN: &str = "https://www.pathofexile.com";
 const PAGE: usize = 10;
 const MAX_IDS: usize = 50;
 const CURSOR_AGE: Duration = Duration::from_secs(120);
+const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+struct Gate {
+    next: Option<Instant>,
+    blocked: bool,
+}
+static GATE: Mutex<Gate> = Mutex::new(Gate {
+    next: None,
+    blocked: false,
+});
+static REQUEST: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Listing {
@@ -94,8 +108,34 @@ pub enum MarketError {
     Network,
     Http(u16),
     InvalidResponse,
+    Reply(ReplyStage, ReplyIssue),
     FiltersChanged,
     Cancelled,
+}
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum ReplyStage { Search, Offers }
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum ReplyIssue { Unreadable, TooLarge, NotJson, ProviderError, MissingTotal, MissingResult, InvalidIds, MissingQueryId }
+impl ReplyStage {
+    fn caption(self) -> &'static str { match self { Self::Search => "search", Self::Offers => "listings" } }
+    fn diagnostic(self, issue: ReplyIssue) -> &'static str {
+        use ReplyIssue::*;
+        match (self, issue) {
+            (Self::Search, Unreadable) => "search_reply_unreadable",
+            (Self::Search, TooLarge) => "search_reply_too_large",
+            (Self::Search, NotJson) => "search_reply_not_json",
+            (Self::Search, ProviderError) => "search_reply_error_object",
+            (Self::Search, MissingTotal) => "search_reply_missing_total",
+            (Self::Search, MissingResult) => "search_reply_missing_result",
+            (Self::Search, InvalidIds) => "search_reply_invalid_ids",
+            (Self::Search, MissingQueryId) => "search_reply_missing_id",
+            (Self::Offers, Unreadable) => "offer_reply_unreadable",
+            (Self::Offers, TooLarge) => "offer_reply_too_large",
+            (Self::Offers, NotJson) => "offer_reply_not_json",
+            (Self::Offers, ProviderError) => "offer_reply_error_object",
+            (Self::Offers, _) => "offer_reply_missing_result",
+        }
+    }
 }
 impl MarketError {
     pub fn diagnostic(&self) -> &'static str {
@@ -109,6 +149,7 @@ impl MarketError {
             Self::Network => "unavailable",
             Self::Http(_) => "http_failure",
             Self::InvalidResponse => "invalid_response",
+            Self::Reply(stage, issue) => stage.diagnostic(*issue),
             Self::FiltersChanged => "filters_changed",
             Self::Cancelled => "cancelled",
         }
@@ -125,7 +166,8 @@ impl fmt::Display for MarketError {
             Self::Expired => f.write_str("Search expired. Select Search listings again."),
             Self::Network => f.write_str("Trade unreachable. Retry or use Open trade site."),
             Self::Http(s) => write!(f, "Official trade returned HTTP {s}. No automatic retry."),
-            Self::InvalidResponse => f.write_str("Unexpected reply. Use Open trade site."),
+            Self::InvalidResponse => f.write_str("Trade returned an unexpected reply. Open on PoE Trade."),
+            Self::Reply(stage,_) => write!(f,"Could not read the trade {} reply. Open on PoE Trade.", stage.caption()),
             Self::FiltersChanged => f.write_str("Filters changed. Select Search listings again."),
             Self::Cancelled => f.write_str("Offer request cancelled."),
         }
@@ -152,8 +194,7 @@ impl Cursor {
         if !input_id(id) {
             return None;
         }
-        let league = utf8_percent_encode(league, NON_ALPHANUMERIC);
-        Some(format!("{ORIGIN}/trade2/search/poe2/{league}/{id}"))
+        link(league, &self.immutable.query).ok()
     }
 
     pub fn can_resume(&self, league: &str, query: &Value, now: Instant) -> Result<(), MarketError> {
@@ -196,6 +237,48 @@ pub fn query_with_options(
     )
 }
 
+pub(crate) fn unique_name_base(item: &Value) -> Option<(&str, &str)> {
+    if item["Unique"] != true { return None; }
+    let name = item["SelectedUnique"].as_str()
+        .or_else(|| (item["Unidentified"] != true).then(|| item["Name"].as_str()).flatten())?;
+    Some((name, item["Base"].as_str()?))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UniqueIndex {
+    Other,
+    Indexed,
+    Unverified,
+    Untradeable,
+}
+pub(crate) fn unique_index(item: &Value) -> UniqueIndex {
+    if item["Unique"] == true && item["ExplicitlyUntradeable"] == true {
+        return UniqueIndex::Untradeable;
+    }
+    unique_name_base(item).map_or(UniqueIndex::Other, |(name, base)| {
+        if animori_market::unique_pair_in_index(name, base) { UniqueIndex::Indexed }
+        else { UniqueIndex::Unverified }
+    })
+}
+impl UniqueIndex {
+    pub(crate) fn blocks_regular_search(self) -> Option<&'static str> {
+        match self {
+            Self::Untradeable => Some("The copied item is explicitly marked untradeable."),
+            Self::Unverified => Some("Exact name and base not in the saved catalog. Use Name + Base on PoE Trade."),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn unique_browser_query(item: &Value, options: ListingOptions) -> Result<Value, String> {
+    if unique_index(item) == UniqueIndex::Untradeable {
+        return Err("The copied item is explicitly marked untradeable.".into());
+    }
+    let (name, base) = unique_name_base(item)
+        .ok_or("A complete unique name and base are needed.")?;
+    animori_market::unique_identity_query(name, base, options)
+}
+
 /// Never transmit client-only options or unrecognized envelope data.
 fn provider_query(query: &Value) -> Value {
     json!({"query":query["query"], "sort":query["sort"]})
@@ -208,6 +291,16 @@ pub fn link(league: &str, query: &Value) -> Result<String, String> {
         .ok_or("Invalid trade link".into())
 }
 
+fn gate() -> std::sync::MutexGuard<'static, Gate> {
+    GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn cool_for(duration: Duration) {
+    let mut g = gate();
+    let target = Instant::now() + duration;
+    if g.next.is_none_or(|n| n < target) {
+        g.next = Some(target);
+    }
+}
 fn delay(header: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> u64 {
     header
         .and_then(|s| {
@@ -254,6 +347,47 @@ fn rejected(data: &[u8]) -> MarketError {
         MarketError::InvalidRequest
     }
 }
+fn decode(response: Response, is_fetch: bool) -> Result<Value, MarketError> {
+    let status = response.status();
+    let hint = response
+        .headers()
+        .get("Retry-After")
+        .and_then(|s| s.to_str().ok());
+    if status == StatusCode::BAD_REQUEST {
+        let mut body = Vec::new();
+        let _ = response.take(16_384).read_to_end(&mut body);
+        return Err(rejected(&body));
+    }
+    if let Err(e) = response_status(status, hint, is_fetch) {
+        match e {
+            MarketError::Wait(secs) => cool_for(Duration::from_secs(secs)),
+            // A refused or challenged service is never retried this session.
+            MarketError::Blocked => gate().blocked = true,
+            _ => (),
+        }
+        return Err(e);
+    }
+    let stage = if is_fetch { ReplyStage::Offers } else { ReplyStage::Search };
+    let mut data = Vec::new();
+    response
+        .take((MAX_RESPONSE + 1) as u64)
+        .read_to_end(&mut data)
+        .map_err(|_| MarketError::Reply(stage, ReplyIssue::Unreadable))?;
+    decode_success_body(&data, stage)
+}
+
+fn decode_success_body(data: &[u8], stage: ReplyStage) -> Result<Value,MarketError> {
+    if data.len() > MAX_RESPONSE {
+        return Err(MarketError::Reply(stage, ReplyIssue::TooLarge));
+    }
+    let value: Value = serde_json::from_slice(data)
+        .map_err(|_| MarketError::Reply(stage, ReplyIssue::NotJson))?;
+    if value["error"].is_object() {
+        return Err(MarketError::Reply(stage, ReplyIssue::ProviderError));
+    }
+    Ok(value)
+}
+
 fn input_id(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= 256
@@ -425,11 +559,9 @@ pub(crate) fn listing_mod_trade_id(group: &str, description: &str) -> Option<Str
     };
     let response = animori_market::request(json!({"op":"read", "lines":[tagged]})).ok()?;
     let prefix = format!("{kind}.stat_");
-    let demo = format!("{kind}.demo_");
-    let fixtures = std::env::var_os("ANIMORI_SOURCE_FIXTURES").is_some_and(|v| v == "1");
     let mut ids = response.as_array()?.iter().filter_map(|row| {
         let id = row["Id"].as_str()?;
-        (id.starts_with(&prefix) || fixtures && id.starts_with(&demo)).then_some(id)
+        id.starts_with(&prefix).then_some(id)
     });
     let only = ids.next()?;
     ids.next().is_none().then(|| only.to_owned())
@@ -715,38 +847,200 @@ fn item_name(item: &Value) -> String {
 /// Synthetic response for the isolated overlay proof. These rolled values
 /// describe a comparison item, never the original item or a current live ask.
 pub(crate) fn overlay_listing_fixture(partial: bool) -> Result<Listing, MarketError> {
-    let mut details = vec![
-        "Rarity: Unique".into(),
-        "Base: Sample Sword".into(),
-        "Requires Level: 65".into(),
-        "Physical Damage: 220-380".into(),
-        "Attacks per Second: 1.25".into(),
-    ];
-    if partial {
-        details.push("Modifier details not supplied by trade.".into());
-    } else {
-        details.extend(
-            [
-                "Explicit:",
-                "277% increased Physical Damage",
-                "+3 to Level of all Melee Skills",
-            ]
-            .map(str::to_owned),
-        );
+    let mut item = json!({
+        "name":"[SableEdge|Sable Edge]", "baseType":"Covetous Blade", "typeLine":"Covetous Blade",
+        "rarity":"Unique", "identified":true, "ilvl":82,
+        "properties":[
+            {"name":"Quality","values":[["+20%",1]]},
+            {"name":"[Physical] Damage","values":[["228-383",0]]},
+            {"name":"[Critical|Critical Hit] Chance","values":[["5.00%",0]]},
+            {"name":"Attacks per Second","values":[["1.25",0]]}
+        ],
+        "requirements":[
+            {"name":"Level","values":[["65",0]]},
+            {"name":"[Strength|Str]","values":[["84",0]]},
+            {"name":"[Dexterity|Dex]","values":[["59",0]]}
+        ],
+        "sockets":[{"type":"rune","group":0,"item":"rune"},{"type":"rune","group":1}]
+    });
+    if !partial {
+        item["implicitMods"] =
+            json!([{"description":"Leeches 15.49% of [Physical] Damage as Life"}]);
+        item["explicitMods"] = json!([
+            {"description":"277% increased [Physical] Damage"},
+            {"description":"+3 to Level of all [Melee] Skills"},
+            {"description":"+16 to [Strength]"},
+            {"description":"+13 to [Dexterity]"},
+            {"description":"+9 to [Intelligence]", "flags":{"desecrated":true}}
+        ]);
+        item["runeMods"] = json!(["18% increased [Physical] Damage"]);
+        item["socketedItems"] = json!([{"typeLine":"Iron Rune","socket":0}]);
     }
-    Ok(Listing {
-        name: "Sample Unique".into(),
-        price: 10.,
-        currency: "divine".into(),
-        age: "2026-01-01T12:00:00Z".into(),
-        details,
-        required_level: Some(65),
-        total_dps: Some(375.),
-        account: Some("Sample Seller".into()),
-        seller_state: Some(SellerState::Online),
-    })
+    let key = "sable_comparison_fixture";
+    let data = json!({"result":[{"id":key,"item":item,"listing":{
+        "price":{"amount":10,"currency":"divine"},"indexed":"2026-01-01T12:00:00Z",
+        "account":{"name":"Sample Seller","online":{"status":"online"}}
+    }}]});
+    listing_page(&data, &[key.to_owned()])?
+        .into_iter()
+        .next()
+        .ok_or(MarketError::InvalidResponse)
 }
 
+#[cfg(test)]
+mod listing_decoder {
+    use super::*;
+    #[test]
+    fn rarity_uses_provider_metadata_not_a_name_or_a_foil_guess() {
+        let full = overlay_listing_fixture(false).unwrap();
+        assert_eq!(listing_rarity(&full), Some("Unique"));
+        assert_eq!(
+            item_rarity(&json!({"rarity":"rare","frameType":3})),
+            Some("Rare")
+        );
+        assert_eq!(item_rarity(&json!({"frameType":3})), Some("Unique"));
+        assert_eq!(item_rarity(&json!({"frameType":"2"})), Some("Rare"));
+        assert_eq!(item_rarity(&json!({"frameTypeId":"magic"})), Some("Magic"));
+        assert_eq!(
+            item_rarity(&json!({"frameType":9,"name":"Headhunter"})),
+            None
+        );
+        assert_eq!(item_rarity(&json!({"name":"Sable Edge"})), None);
+    }
+    #[test]
+    fn comparable_mod_matches_are_same_catalog_id_and_kind_and_not_duplicates() {
+        let mut full = overlay_listing_fixture(false).unwrap();
+        assert_eq!(
+            listing_mod_trade_id("Explicit", "268% increased Physical Damage").as_deref(),
+            Some("explicit.stat_1509134228")
+        );
+        assert_eq!(
+            listing_mod_trade_id("Explicit", "+3 to Level of all Melee Skills").as_deref(),
+            Some("explicit.stat_9187492")
+        );
+        let physical =
+            verified_mod_match(&full, "explicit", "268% increased Physical Damage").unwrap();
+        assert_eq!(full.details[physical], "277% increased Physical Damage");
+        assert!(verified_mod_match(&full, "explicit", "+3 to Level of all Melee Skills").is_some());
+        assert_eq!(
+            verified_mod_match(&full, "implicit", "268% increased Physical Damage"),
+            None
+        );
+        assert_eq!(
+            verified_mod_match(&full, "rune", "+3 to Level of all Melee Skills"),
+            None
+        );
+        assert_eq!(
+            verified_mod_match(&full, "pseudo", "+3 to Level of all Melee Skills"),
+            None
+        );
+        assert_eq!(
+            verified_mod_match(
+                &full,
+                "explicit",
+                "123% synthetic unmatched familiar modifier"
+            ),
+            None
+        );
+        full.details
+            .insert(physical + 1, "290% increased Physical Damage".into());
+        assert_eq!(
+            verified_mod_match(&full, "explicit", "268% increased Physical Damage"),
+            None
+        );
+        assert_eq!(
+            verified_mod_match(
+                &overlay_listing_fixture(true).unwrap(),
+                "explicit",
+                "268% increased Physical Damage"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn marked_partial_response_keeps_identity_and_dps_without_inventing_mods() {
+        let data = json!({"result":[{"id":"target","item":{
+            "name":"[SableEdge|Sable Edge]","baseType":"Covetous Blade","typeLine":"Covetous Blade",
+            "ilvl":82, "properties":[
+                {"name":"[Physical] Damage","values":[["228–383",0]]},
+                {"name":"[Critical|Critical Hit] Chance","values":[["5.00%",0]]},
+                {"name":"Attacks per Second","values":[["1.25",0]]}],
+            "requirements":[{"name":"[Level]","values":[["65",0]]},
+                {"name":"[Strength|Str]","values":[["84",0]]}, {"name":"[Dexterity|Dex]","values":[["59",0]]}]
+        },"listing":{"price":{"amount":10,"currency":"divine"}}}]});
+        let rows = listing_page(&data, &["target".into()]).unwrap();
+        let row = &rows[0];
+        assert_eq!(row.name, "Sable Edge · Covetous Blade");
+        assert_eq!(row.total_dps, Some(381.88));
+        assert_eq!(listing_physical_dps(&row), Some(381.88));
+        assert_eq!(row.required_level, Some(65));
+        assert_eq!(
+            row.details,
+            [
+                "Item level: 82",
+                "Physical Damage: 228–383",
+                "Critical Hit Chance: 5.00%",
+                "Attacks per Second: 1.25",
+                "Requirements:",
+                "Requires Level: 65",
+                "Str: 84",
+                "Dex: 59",
+                "Modifier details not supplied by trade."
+            ]
+        );
+    }
+
+    #[test]
+    fn object_and_legacy_mods_keep_order_groups_and_source() {
+        let item = json!({"itemLevel":90,"baseType":"Sword","typeLine":"Exceptional Sword","corrupted":true,
+            "properties":[{"name":"Quality","values":[["+20%",1]]}],
+            "grantedSkills":[{"name":"Level %0 %1","displayMode":3,"values":[["18",0],["Skill",0]]}],
+            "sockets":[{"type":"rune"},{"type":"rune"}],"socketedItems":[{"typeLine":"Iron Rune"}],
+            "implicitMods":[{"description":"10% increased [Physical] Damage"}],
+            "explicitMods":[{"description":"[Life|Life Recoup] modifier"},{"description":"Modifier B","flags":{"fractured":true,"mutated":true}}, {"description":"Modifier C","flags":{"desecrated":true}},{"description":"Modifier D","flags":{"crafted":true}}],
+            "runeMods":["30% [Physical] Damage"],"bondedMods":["Bonded modifier"],
+            "logbookMods":[{"name":"Olhroth's Gate","faction":{"name":"Knights"},"mods":["More loot"]}],
+            "ultimatumMods":[{"type":"Some challenge","tier":2}],
+            "hybrid":{"explicitMods":["Another form"]}});
+        let d = details(&item);
+        for required in [
+            "Item level: 90",
+            "Base type: Sword",
+            "Quality: +20%",
+            "Rune Sockets: 2",
+            "Iron Rune",
+            "Level 18 Skill",
+            "Implicit:",
+            "10% increased Physical Damage",
+            "Explicit:",
+            "Life Recoup modifier",
+            "Fractured:",
+            "Modifier B (Mutated)",
+            "Desecrated:",
+            "Modifier C",
+            "Crafted:",
+            "Modifier D",
+            "Runes:",
+            "Bonded:",
+            "Olhroth's Gate Knights",
+            "Some challenge (Tier 2)",
+            "Hybrid:",
+            "Corrupted",
+        ] {
+            assert!(d.iter().any(|s| s == required), "{required} not in {d:?}");
+        }
+        assert!(!d.iter().any(|s| s.contains("not supplied")));
+        assert_eq!(
+            details(&json!({"explicitMods":[]})),
+            ["No modifiers in this trade response."]
+        );
+        assert_eq!(
+            details(&json!({"implicitMods":[{"noDescription":42}]})),
+            ["Some modifier details could not be read. See official trade."]
+        );
+    }
+}
 fn required_level(item: &Value) -> Option<u16> {
     item["requirements"]
         .as_array()?
@@ -773,10 +1067,7 @@ fn range_mean(value: &str) -> Option<f64> {
 
 pub(crate) fn listing_physical_dps(listing: &Listing) -> Option<f64> {
     let value = |key: &str| {
-        let mut fields = listing
-            .details
-            .iter()
-            .filter_map(|line| line.strip_prefix(key));
+        let mut fields = listing.details.iter().filter_map(|line| line.strip_prefix(key));
         let first = fields.next()?.trim();
         fields.next().is_none().then_some(first)
     };
@@ -836,7 +1127,7 @@ fn total_dps(item: &Value) -> Option<f64> {
 fn listing_page(data: &Value, requested: &[String]) -> Result<Vec<Listing>, MarketError> {
     let rows = data["result"]
         .as_array()
-        .ok_or(MarketError::InvalidResponse)?;
+        .ok_or(MarketError::Reply(ReplyStage::Offers, ReplyIssue::MissingResult))?;
     let mut by_id = HashMap::new();
     for v in rows.iter().take(30) {
         let Some(id) = v["id"]
@@ -895,12 +1186,12 @@ fn search_page(
 ) -> Result<Results, MarketError> {
     let total = source["total"]
         .as_u64()
-        .ok_or(MarketError::InvalidResponse)?
+        .ok_or(MarketError::Reply(ReplyStage::Search, ReplyIssue::MissingTotal))?
         .try_into()
-        .map_err(|_| MarketError::InvalidResponse)?;
+        .map_err(|_| MarketError::Reply(ReplyStage::Search, ReplyIssue::MissingTotal))?;
     let raw = source["result"]
         .as_array()
-        .ok_or(MarketError::InvalidResponse)?;
+        .ok_or(MarketError::Reply(ReplyStage::Search, ReplyIssue::MissingResult))?;
     let mut seen = HashSet::new();
     let ids: Vec<_> = raw
         .iter()
@@ -911,7 +1202,7 @@ fn search_page(
         .collect();
     if ids.is_empty() {
         if !raw.is_empty() {
-            return Err(MarketError::InvalidResponse);
+            return Err(MarketError::Reply(ReplyStage::Search, ReplyIssue::InvalidIds));
         }
         return Ok(Results {
             total,
@@ -921,7 +1212,7 @@ fn search_page(
     let id = source["id"]
         .as_str()
         .filter(|s| input_id(s))
-        .ok_or(MarketError::InvalidResponse)?;
+        .ok_or(MarketError::Reply(ReplyStage::Search, ReplyIssue::MissingQueryId))?;
     let state = Arc::new(Search {
         id: id.into(),
         ids,
@@ -964,13 +1255,6 @@ fn fetch_page(
             next: end,
         }),
     })
-}
-
-pub fn search_if(_: &str, _: &Value, _: impl Fn() -> bool) -> Result<Results, MarketError> {
-    Err(MarketError::Blocked)
-}
-pub fn more(_: Cursor, _: &str, _: &Value, _: impl Fn() -> bool) -> Result<Results, MarketError> {
-    Err(MarketError::Blocked)
 }
 
 const FIXTURE: &str = include_str!("../../fixtures/offers-sanitized.json");
@@ -1095,6 +1379,41 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn final_page_handoff_is_bound_to_the_verified_league_filters_sort_and_ttl() {
+        let final_page = fixture(2).unwrap();
+        assert!(final_page.more.is_none());
+        let handoff = final_page.handoff.unwrap();
+        let now = Instant::now();
+        let query = &handoff.immutable.query;
+        let url = handoff.trade_url("Preview League", query, now).unwrap();
+        assert_eq!(url, link("Preview League", query).unwrap());
+        assert!(url.starts_with("https://pathofexile2.com/trade/search/poe2/Preview%20League/H4sI"));
+        let mut other = query.clone();
+        other["sort"] = json!({"price":"desc"});
+        assert!(handoff.trade_url("Preview League", &other, now).is_none());
+        assert!(handoff.trade_url("Other", query, now).is_none());
+        assert!(
+            handoff
+                .trade_url("Preview League", query, now + CURSOR_AGE)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn fixture_respects_provider_price_order_within_a_currency() {
+        for (direction, expected) in [("asc", vec![1., 2., 3.]), ("desc", vec![3., 2., 1.])] {
+            let q = json!({"query":{"filters":{"trade_filters":{"filters":{
+                "price":{"option":"divine"}
+            }}}},"sort":{"price":direction}});
+            let r = fixture_request("Preview League", &q, None).unwrap();
+            assert_eq!(
+                r.listings.iter().map(|l| l.price).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn complexity_rejection_is_not_an_empty_market() {
         assert_eq!(
             rejected(br#"{"error":{"message":"Query is too complex."}}"#),
@@ -1185,12 +1504,27 @@ mod tests {
         );
         assert_eq!(
             listing_page(&json!({"message":"maintenance"}), &[]),
-            Err(MarketError::InvalidResponse)
+            Err(MarketError::Reply(ReplyStage::Offers, ReplyIssue::MissingResult))
         );
         let now = chrono::DateTime::parse_from_rfc2822("Mon, 14 Dec 2026 00:00:00 GMT")
             .unwrap()
             .to_utc();
         assert_eq!(delay(Some("Mon, 14 Dec 2026 00:01:03 GMT"), now), 63);
+    }
+    #[test]
+    fn bounded_provider_reply_classification_distinguishes_zero_hits_without_followup() {
+        use ReplyIssue::*;
+        use ReplyStage::*;
+        assert_eq!(decode_success_body(b"<html>Blocked</html>",Search),Err(MarketError::Reply(Search,NotJson)));
+        assert_eq!(decode_success_body(br#"{"error":{"code":5}}"#,Offers),Err(MarketError::Reply(Offers,ProviderError)));
+        assert_eq!(decode_success_body(&vec![0u8;MAX_RESPONSE+1],Offers),Err(MarketError::Reply(Offers,TooLarge)));
+        let run=|raw:Value|search_page(&raw,"Preview League",&json!({}),Instant::now(), |_,_| panic!("Never fetch on invalid or zero-result search"));
+        assert_eq!(run(json!({})).unwrap_err(),MarketError::Reply(Search,MissingTotal));
+        assert_eq!(run(json!({"total":1})).unwrap_err(),MarketError::Reply(Search,MissingResult));
+        assert_eq!(run(json!({"total":1,"result":[42]})).unwrap_err(),MarketError::Reply(Search,InvalidIds));
+        assert_eq!(run(json!({"total":1,"result":["fixture"]})).unwrap_err(),MarketError::Reply(Search,MissingQueryId));
+        let zero=run(json!({"total":0,"result":[]})).unwrap();
+        assert!(zero.total==0 && zero.listings.is_empty() && zero.handoff.is_none());
     }
     #[test]
     fn manual_fetch_failure_has_no_hidden_followup() {
@@ -1297,7 +1631,7 @@ mod tests {
         .unwrap();
         assert_eq!(q["query"]["stats"][0]["filters"][0]["value"]["min"], 90);
         assert!(link("Conquerors of Wraeclast", &q).unwrap().starts_with(
-            "https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/"
+            "https://pathofexile2.com/trade/search/poe2/Conquerors%20of%20Wraeclast/"
         ));
     }
 }
