@@ -60,9 +60,51 @@ const OPEN_UNIQUES:u32=WM_APP+190;
 const RUMOURS:u32=WM_APP+189;
 const R_KEY:isize=(1<<16)|b'R' as isize;
 static KEY_RUMOUR: AtomicIsize = AtomicIsize::new(R_KEY);
-const BUSY_KEY:&str="Rumours shortcut unavailable. Change it in Settings. Check NVIDIA Statistics.";
+const BUSY_KEY:&str="Rumours key unavailable. Check NVIDIA Statistics or change the shortcut.";
+const OPEN_RUMOURS:i32=6990;
+const MENU_KEY:i32=0x48b3;
+// Keep unrelated applications' shortcuts untouched. The low-level game
+// shortcut is foreground gated. Only the interactive Animori window owns
+// a Windows registration, released on loss of activation.
+static LIVE_KEYS:AtomicBool=AtomicBool::new(false);
+static GAME_KEYS:AtomicBool=AtomicBool::new(false);
+static MENU_ACTIVE:AtomicBool=AtomicBool::new(false);
+static MENU_BINDING:AtomicIsize=AtomicIsize::new(0);
+unsafe fn menu_key(h:HWND,active:bool){
+    MENU_ACTIVE.store(active,Ordering::Release);
+    if MENU_BINDING.swap(0,Ordering::AcqRel)!=0 { UnregisterHotKey(h,MENU_KEY); }
+    let key=KEY_RUMOUR.load(Ordering::Acquire);
+    if active && key>0 && RegisterHotKey(h,MENU_KEY,((key>>16) as u32)|MOD_NOREPEAT,(key&65535) as u32)!=0 {
+        MENU_BINDING.store(key,Ordering::Release);
+    }
+}
+fn key_busy()->bool {
+    KEY_RUMOUR.load(Ordering::Acquire)==0 ||
+        (MENU_ACTIVE.load(Ordering::Acquire) && MENU_BINDING.load(Ordering::Acquire)==0)
+}
+fn rumours_status()->&'static str {
+    if key_busy() {"Key busy. Remap or open Rumours from Home."}
+    else if LIVE_KEYS.load(Ordering::Acquire) && !GAME_KEYS.load(Ordering::Acquire) {"Game shortcut offline. Open Rumours from Home."}
+    else {"Rumours ready in PoE and Animori. Home opens history."}
+}
+fn matches_menu_key(lp:LPARAM)->bool {
+    menu_chord(MENU_BINDING.load(Ordering::Acquire),lp)
+}
+fn menu_chord(key:isize,lp:LPARAM)->bool {
+    key!=0 && (lp>>16)&65535==key&65535 && lp&15==key>>16
+}
+#[test]
+fn rumour_menu_rejects_inactive_stale_or_mismatched_shortcuts(){
+    let alt_r=(b'R' as isize)<<16 | 1;
+    assert!(menu_chord(R_KEY,alt_r));
+    assert!(!menu_chord(0,alt_r));
+    assert!(!menu_chord(R_KEY,(b'F' as isize)<<16 | 1));
+    assert!(!menu_chord(R_KEY,alt_r | 4));
+    assert!(!menu_chord(0x60079,alt_r));
+    assert!(menu_chord(0x60079,0x790006));
+}
 // A short reservation probes Windows conflicts, then immediately releases
-// the key. The foreground-gated hook remains the only source of actions.
+// the key. Only the foreground-gated game hook can request a scan.
 unsafe fn probe_rumour(h:HWND,key:isize)->bool{
     if key<=0 || matches!(key,E_KEY|V_KEY|0x30050) {return false}
     let mask=(key>>16) as u32;
@@ -1052,9 +1094,10 @@ impl App {
         } else { "Choose Trade in Animori to open GGG." });
     }
     unsafe fn show_rumours(&self, chart:Option<crate::voyage::Chart>) {
-        if let Err(e)=rumours::open(self.store.data_dir(),self.settings.league(),chart) {
-            self.status(&e);
-        }
+        let count=chart.as_ref().map_or(0,|c|c.visible);
+        let result=rumours::open(self.store.data_dir(),self.settings.league(),chart);
+        self.log(crate::diagnostics::Event::Scan{phase:if result.is_ok(){"rumours_open"}else{"rumours_open_failed"},count});
+        if let Err(e)=result {self.status(&e);}
     }
     unsafe fn tray_action(&mut self, action: u32) {
         match action {
@@ -1218,6 +1261,7 @@ impl App {
     }
 
     unsafe fn command(&mut self, id: i32, notice: usize) {
+        if id==OPEN_RUMOURS && notice==0 {self.show_rumours(None);return;}
         if id==BACK_TO_LIST && self.win_card.is_some() {
             self.win_card=None;
             self.dismiss_labels_now();
@@ -1357,7 +1401,7 @@ impl App {
                     }
                     s.price_unit = unit;
 
-                    if !self.fixture && !probe_rumour(self.root,a) {self.status(BUSY_KEY);return}
+                    if !self.fixture && a!=MENU_BINDING.load(Ordering::Acquire) && !probe_rumour(self.root,a) {self.status(BUSY_KEY);return}
                     s.rumour_key=rumour;
                     s.toggle_key = scan;
                     if !self.c.c.is_null() {
@@ -1391,8 +1435,9 @@ impl App {
                         }
                         self.settings = s;
                         KEY_RUMOUR.store(a,Ordering::Release);
+                        if !self.fixture {menu_key(self.root,MENU_ACTIVE.load(Ordering::Acquire));}
                         KEY_SCAN.store(b, Ordering::Release);
-                        self.status("Settings saved.");
+                        self.status(rumours_status());
                     } else {
                         self.status("Settings could not be saved.");
                     }
@@ -2087,7 +2132,12 @@ impl App {
             self.latest_scan.as_ref().is_some_and(|s| crate::scan_events::current(s.game, s.ticket)
                 && crate::overlay::is_live(s.game,s.frame))
         };
-        if !alive { self.dismiss_labels_now(); }
+        if !alive {
+            let fallback=self.scan.as_ref().is_some_and(|s|s.rumour_only&&s.game==game_window()
+                && crate::scan_events::current(s.game,s.ticket));
+            self.dismiss_labels_now();
+            if fallback { self.show_rumours(None); }
+        }
     }
     unsafe fn recipe_click(&mut self,ticket:usize,button:HWND){
         let Some(scene)=self.latest_scan.as_ref() else{return};
@@ -2138,8 +2188,13 @@ impl App {
         self.log(crate::diagnostics::Event::ScanShown { phase, quotes: 0, presented: shown });
     }
     unsafe fn manual_scan(&mut self) {self.capture_once(false,)}
-    unsafe fn manual_rumours(&mut self) {
-        if !rumours::resume_pending() {self.capture_once(true,)}
+    unsafe fn manual_rumours(&mut self, source:HWND) {
+        if rumours::resume_pending() {return}
+        if self.scan.is_some() || source.is_null() || source!=game_window() {
+            self.show_rumours(None);
+            return;
+        }
+        self.capture_once(true)
     }
     unsafe fn capture_once(&mut self, rumour_only:bool,
     ) {
@@ -2161,6 +2216,7 @@ impl App {
                 phase: "game_not_foreground",
                 count: 0,
             });
+            if rumour_only {self.show_rumours(None);}
             return;
         }
         self.return_to = game;
@@ -2225,10 +2281,12 @@ impl App {
         // Reject a stale result before it can change the notebook, ledger,
         // selected stash or price queue. A cursor move alone keeps the ticket.
         if !job.accepts(frame, self.settings.league(), crate::scan_events::current(job.game, job.ticket)) {
+            let fallback=job.rumour_only && job.game==game_window() && crate::scan_events::current(job.game,job.ticket);
             crate::scan_events::retire(job.game,job.ticket);
             self.release_scan_mouse();
             KillTimer(self.root, SCAN_WATCH);
             self.log(Event::Scan { phase: "stale_scan_ignored", count: 0 });
+            if fallback { self.show_rumours(None); }
             return;
         }
         if job.rumour_only {
@@ -2310,7 +2368,14 @@ impl App {
     fn stash_summary(&self, tab:&crate::stash::Stash, now:chrono::DateTime<chrono::Utc>)->String {
         let (rows, missing)=crate::counts::rows(tab);
         let unread=missing.len();
-        if rows.is_empty(){return format!("No verified quantities · {unread} unread · no subtotal")}
+        let clipped=tab.cells.iter().filter(|c|c.rect.w<=0 || c.rect.h<=0).count();
+        let icons=tab.cells.iter().filter(|c|c.name.is_none() && c.rect.w>0 && c.rect.h>0).count();
+        let qty=unread.saturating_sub(icons+clipped);
+        let mut issues=String::new();
+        if clipped!=0 {issues.push_str(&format!(" · {clipped} cropped"))}
+        if icons!=0 {issues.push_str(&format!(" · {icons} unknown ID"))}
+        if qty!=0 {issues.push_str(&format!(" · {qty} qty ?"))}
+        if rows.is_empty(){return format!("No verified stacks{issues} · no subtotal")}
         let units=rows.iter().map(|r| u64::from(r.qty)).sum::<u64>();
         if tab.tab=="Tablets (visible page)" {
             let noun=if units==1{"tablet"}else{"tablets"};
@@ -2324,8 +2389,12 @@ impl App {
         }else if let Some((div,ex))=v.exchange {
             format!("~{:.2} div / {:.1} ex",v.total/div,v.total*ex)
         }else{format!("~{:.2} c",v.total)};
-        let status=if v.excluded==v.rows.len(){"No subtotal"}else if unread>0||v.excluded>0{"Partial"}else{"Total"};
-        format!("{status} · {units} units · {amount} · {unread} unread · {} unpriced",v.excluded)
+        let status=if v.excluded==v.rows.len(){"No subtotal"}else if unread>0||v.excluded>0{"Priced subtotal"}else{"Total"};
+        if v.excluded>0 {
+            let why=if self.pricing.is_loading(){"pending"}else{"unpriced"};
+            issues.push_str(&format!(" · {} {why}",v.excluded));
+        }
+        format!("{status} · {amount} · {units} units read{issues}")
     }
     fn priced_labels(labels: &[crate::overlay::Label]) -> usize {
         labels.iter().filter(|l| l.caption.as_bytes().first().is_some_and(|b|
@@ -2335,7 +2404,7 @@ impl App {
     // header. "?", "No quote" and loading labels carry no price.
     fn quote_count(read: &crate::scan::Read, labels: &[crate::overlay::Label]) -> usize {
         match read {
-            crate::scan::Read::Ritual(_) => Self::priced_labels(labels),
+            crate::scan::Read::Ritual(_) | crate::scan::Read::Stash(_) => Self::priced_labels(labels),
             _ => labels.len(),
         }
     }
@@ -2484,8 +2553,9 @@ impl App {
                     let label=match (c.name.as_deref(),n){
                         (Some(name),Some(qty))=>caption(name,f64::from(qty))?,
                         (Some(_),None)=>"Qty ?".into(),
-                        (None,_)=>"No quote".into(),
+                        (None,_)=>"ID ?".into(),
                     };
+                    let label=if label=="Qty ?" && s.counts.iter().filter(|q|q.is_none()).count()>5 {"?".into()} else {label};
                     Some(Label {
                         box_: c.rect,
                         caption: label,
@@ -2699,7 +2769,7 @@ impl App {
             ], counts:vec![Some(3),None],
         });
         let (badges,header)=self.scan_display(&stash);
-        if badges.len()!=2 || badges[0].caption!="No quote" || badges[1].caption!="Qty ?"
+        if badges.len()!=2 || badges[0].caption!="ID ?" || badges[1].caption!="Qty ?"
             || !header.caption.contains("no subtotal") {return false}
         self.settings.overlay_floor = 8.0;
         self.settings.overlay_floor_unit = "chaos".into();
@@ -2801,6 +2871,9 @@ impl App {
     }
 }
 unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg==WM_ACTIVATEAPP && h==hwnd() && LIVE_KEYS.load(Ordering::Acquire) {
+        menu_key(h,wp!=0);
+    }
     if let Some(result)=tray::themed_message(msg,wp,lp) {return result;}
     if let Some(r) = theme::paint_message(h, msg, wp, lp) {
         return r;
@@ -2956,7 +3029,10 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 app.open_uniques();
                 crate::window_surface::reveal(app.root,false,None,!app.fixture);
             }
-            RUMOURS => app.manual_rumours(),
+            // Menu requests can never capture. Only the trusted game
+            // keyboard callback supplies a foreground game window.
+            WM_HOTKEY if wp==MENU_KEY as usize && matches_menu_key(lp) => app.show_rumours(None),
+            RUMOURS if KEY_RUMOUR.load(Ordering::Acquire)!=0 => app.manual_rumours(lp as HWND),
             n if tools::is_search(n)=>{
                 let verified = !app.fixture && lp!=0 && lp as HWND==game_window();
                 // The isolated window test uses its own root as the recipient
@@ -3446,11 +3522,14 @@ fn run_inner(
         } else {
             null_mut()
         };
+        LIVE_KEYS.store(!harness,Ordering::Release);
+        GAME_KEYS.store(!hook.is_null(),Ordering::Release);
         if preview_item {
             println!("review-item hook={} clipboard_listener={} fixture=false",!hook.is_null(),listener);
         }
         let diag = (!harness).then(|| crate::diagnostics::Diagnostics::new(store.data_dir()));
         if let Some(d) = &diag {
+            d.log(crate::diagnostics::Event::Scan{phase:if rkey==0{"rumours_conflict"}else if hook.is_null(){"rumours_hook_failed"}else{"rumours_hook_ready"},count:0});
             d.log(crate::diagnostics::Event::Started {
                 keyboard: !hook.is_null(),
                 clipboard: listener,
@@ -4168,6 +4247,8 @@ fn run_inner(
                 })
             })
             .unwrap_or(font);
+        LIVE_KEYS.store(false,Ordering::Release);
+        if !harness {menu_key(h,false);}
         MAIN.store(0, Ordering::Release);
         DestroyWindow(h);
         if !current_font.is_null() {
@@ -4192,8 +4273,8 @@ fn run_inner(
 }
 
 #[test]
-fn ritual_price_telemetry_excludes_unknown_and_pending_labels() {
-    let labels = ["?", "No quote", "...", "2 c", "~0.3 c", "<0.01 c"].map(|caption| {
+fn overlay_price_telemetry_excludes_unknown_and_pending_labels() {
+    let labels = ["?", "ID ?", "Qty ?", "No quote", "...", "2 c", "~0.3 c", "<0.01 c"].map(|caption| {
         crate::overlay::Label {
             caption: caption.into(),
             box_: crate::ritual_model::Rect {x:0, y:0, w:1, h:1},
@@ -4201,5 +4282,5 @@ fn ritual_price_telemetry_excludes_unknown_and_pending_labels() {
         }
     });
     assert_eq!(App::priced_labels(&labels), 3);
-    assert_eq!(App::priced_labels(&labels[..3]), 0);
+    assert_eq!(App::priced_labels(&labels[..5]), 0);
 }

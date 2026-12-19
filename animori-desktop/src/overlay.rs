@@ -62,7 +62,7 @@ const CRIMSON: (u32, u32, u32) = (0x2a23a9, 0x818de3, 0xe7f6ff);
 const CHARCOAL: (u32, u32, u32) = (0x22242b, 0x525765, 0xe7f6ff);
 fn neutral(s: &str) -> bool {
     let s = s.trim();
-    matches!(s, "?" | "No quote" | "...")
+    matches!(s, "?" | "ID ?" | "Qty ?" | "No quote" | "...")
         || s.starts_with('~')
         || s.starts_with("Checking prices")
         || s.starts_with("No price data")

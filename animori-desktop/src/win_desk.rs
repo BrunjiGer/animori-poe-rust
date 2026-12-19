@@ -222,13 +222,9 @@ impl App {
         self.c.status = self.label("", 42, 608, 550, 42);
         if self.sheet.title=="RUNESHAPES"{self.btn("Reset chain",6988,602,602,132);}else{self.btn("Uniques  Alt+V",uniques::OPEN,602,602,132);}
         self.btn("Refresh prices", BREFRESH, 743, 602, 112);
-        if self.sheet.title=="RUNESHAPES"{self.btn("Plan / Atlas",6989,865,602,115);}else{self.label(
-            &format!("Rumours  {}",if KEY_RUMOUR.load(Ordering::Relaxed)==0 {"Key busy"}else{&self.settings.rumour_key}),
-            865,
-            605,
-            133,
-            23,
-        );
+        if self.sheet.title=="RUNESHAPES"{self.btn("Plan / Atlas",6989,865,602,115);}else{
+        let key=if key_busy() {"Busy"}else{&self.settings.rumour_key};
+        self.btn(&format!("Rumours  {key}"),OPEN_RUMOURS,865,602,125);
         self.label(
             &format!("Scan window  {}", self.settings.toggle_key),
             865,
@@ -631,7 +627,7 @@ impl App {
             421,
         );
         EnableWindow(self.c.startup, (startup && state.is_ok()) as i32);
-        self.label("Change the key if another overlay uses it.", 527, 463, 412, 24);
+        self.label(rumours_status(),527,463,443,24);
         self.c.hideout = self.check(1042, false, 938, 461);
         EnableWindow(self.c.hideout,0);
         ShowWindow(self.c.hideout,SW_HIDE);

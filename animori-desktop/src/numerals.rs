@@ -47,6 +47,9 @@ struct Field {
 }
 impl Field {
     fn sample(s: &Shot, r: Rect, scale: f64) -> Option<Self> {
+        Self::sample_at(s,r,scale,1.,0.)
+    }
+    fn sample_at(s: &Shot, r: Rect, scale: f64, glyph:f64, indent:f32) -> Option<Self> {
         if !(0.62..=2.55).contains(&scale)
             || r.x < 0
             || r.y < 0
@@ -60,7 +63,7 @@ impl Field {
         // Correct for the sampling phase of resized screenshots. A 64px Essence
         // slot uses the same type size as a 70px currency slot.
         let mut a = Vec::with_capacity(WIDTH * 56);
-        let coord = |i: usize| (((i + 1) as f32 * 0.5 * scale as f32) - 0.5).max(0.);
+        let coord = |i: usize| ((((i + 1) as f32 * 0.5 - 3.) * glyph as f32 + 3.)*scale as f32 - 0.5).max(0.);
         let value = |x: i32, y: i32| {
             if x >= r.w || y >= r.h {
                 return 0.;
@@ -71,7 +74,7 @@ impl Field {
         for y in 0..56 {
             let py = coord(y);
             for x in 0..WIDTH {
-                let px = coord(x);
+                let px = coord(x) + indent * scale as f32;
                 let row = |j| {
                     value(px as i32, j) * (1. - px.fract()) + value(px as i32 + 1, j) * px.fract()
                 };
@@ -323,6 +326,81 @@ impl Field {
 }
 pub(crate) fn read(s: &Shot, r: Rect, scale: f64) -> Option<u32> {
     Field::sample(s, r, scale)?.read(scale)
+}
+
+// Stash digits use a common glyph scale for the entire tab. A small change
+// in UI text size is not a reason to accept a lower confidence match.
+// Keep the native decision unless multiple other stacks agree on a better
+// sampling scale. Use the same pixels even for the secondary checks.
+pub(crate) fn orb_counts(s:&Shot, cells:&[crate::ritual_model::Cell], counts:&mut [Option<u32>], scale:f64){
+    if cells.len()<4 || cells.len()!=counts.len() {return}
+    let mut lines=Vec::new();
+    for (index,c) in cells.iter().enumerate() {
+        let r=c.rect;
+        if r.w<39 || r.h.abs_diff(r.w)>2 || crate::fixed_tabs::edge(s,r,scale)<2 {continue;}
+        let Some(f)=Field::sample(s,r,scale) else{continue};
+        // Meter the first glyph only. For a single digit the right half
+        // of a two-glyph sample may be bright, unrelated item artwork.
+        let mut peaks:Vec<_>= (11..38).flat_map(|y| (12..30).map(move |x|(x,y))).map(|(x,y)|f.get(x,y)as u8).collect();
+        peaks.sort_unstable();
+        let peak=peaks[peaks.len()-12];
+        let low=peaks[peaks.len()/10];
+        // Require a real outlined glyph, not just flat dark artwork.
+        let gain=if (145..229).contains(&peak) && low<70 && peak-low>=116{
+            (250./f32::from(peak)).min(1.52)
+        }else{1.};
+        lines.push((index,r,gain));
+    }
+    if lines.len()<4 {return}
+    let vote=|r:Rect,gain:f32,k:f64,indent:f32|->Option<u32>{
+        let mut field=Field::sample_at(s,r,scale,k,indent)?;
+        if gain>1. {
+            for v in &mut field.a{*v=(*v*gain).min(255.)}
+        }
+        field.read(scale*k)
+    };
+
+    let mut choices=vec![];
+    for percent in [100,92,108]{
+        let k=percent as f64/100.;
+        let votes=lines.iter().map(|&(_,r,g)|vote(r,g,k,0.)).collect::<Vec<_>>();
+        let n=votes.iter().flatten().count();
+        choices.push((n,k,votes));
+    }
+    let before=choices[0].0;
+    choices.sort_by_key(|(n,_,_)|std::cmp::Reverse(*n));
+    let (_,k,_) = &choices[0];
+    let changed=*k!=1. && choices[0].0>=before+3 && choices[0].0*2>=lines.len() && choices[0].0>=choices[1].0+3;
+    let k=if changed{*k}else{1.0};
+    let selected=choices.iter().find(|x|x.1==k).unwrap();
+    for (i,&(index,r,gain)) in lines.iter().enumerate(){
+        let old=counts[index];
+        if !changed && (old.is_some() || gain==1.) {continue;}
+        let primary=selected.2[i];
+        let votes=[vote(r,gain,k-0.012,0.),primary,vote(r,gain,k+0.012,0.)];
+        let accepted=primary.filter(|v|votes.iter().flatten().all(|x|x==v)&&votes.iter().flatten().count()>=2);
+        if changed && let Some(n)=old && votes.iter().flatten().any(|&v|v!=n){
+            counts[index]=None;
+        }else if old.is_none(){counts[index]=accepted}
+    }
+    // Some layouts inset the number a few pixels farther from the left.
+    // Require agreement at two offsets and a repeated, tab-wide effect.
+    // Never replace an existing count or read the adjacent cell.
+    if !changed && lines.len()>=8 && selected.0*5<lines.len()*4 {
+        let mut recovered=Vec::new();
+        let mut anchors=0;
+        for &(i,r,gain) in &lines {
+            let Some(n)=vote(r,gain,1.,2.) else {continue};
+            if vote(r,gain,1.,3.)!=Some(n) {continue}
+            if let Some(old)=counts[i] {
+                if old!=n {return}
+                anchors+=1;
+            }else{recovered.push((i,n))}
+        }
+        if anchors>=4 && recovered.len()>=3 && (anchors+recovered.len())*4>=lines.len()*3 {
+            for (i,n) in recovered {counts[i]=Some(n);}
+        }
+    }
 }
 
 #[cfg(test)]

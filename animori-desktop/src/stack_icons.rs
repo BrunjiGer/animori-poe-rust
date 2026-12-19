@@ -222,7 +222,8 @@ fn choose(
         // cannot disambiguate palette swaps. A genuinely near-neutral icon
         // in a colour capture must still agree on low chroma.
         let neutral =
-            sat >= 5 && sat <= 23 && a.saturation <= 23 && sat.abs_diff(a.saturation) <= 6;
+            sat >= 5 && sat <= 23 && a.saturation <= 23 && sat.abs_diff(a.saturation) <= 6
+            && (sat <= 11 || hue_error(&hues,&a.hue) <= 335);
         let err = if sat < 5 {
             0
         } else if neutral {
@@ -266,7 +267,12 @@ fn choose(
             || err > 140
             || score > 398
             || sat.abs_diff(a.saturation) > 23
-            || hue_error(&hues, &a.hue) > 335
+            // A nearly white icon can have a tiny, unstable histogram.
+            // Require a distinctive multi-probe shape AND matching absolute
+            // chroma before disregarding the hue of that residual tint.
+            || (hue_error(&hues, &a.hue) > 335 && !(sat<=10 && a.saturation<=5
+                && sat.abs_diff(a.saturation)<=5 && shape<=255 && third<=410
+                && best[1].0-score>=68 && crop.is_some()))
             || unreliable_channels(a, &hues, sat))
     {
         return None;
@@ -327,8 +333,36 @@ pub fn identify(s: &Shot, r: Rect) -> Option<&'static str> {
         _ => animori_market::exact_reward_key(entry.key),
     }
 }
+// Two public market identities omitted by the square-only bank. Each row
+// contains mean saturation, 24 hue bins and 1536 projection signs. Kept
+// separate to preserve veto/duplicate roles and the existing row numbering.
+// Source keys: mapfragment/{tangamazukey,kingofthemisthead}. No pixels.
+const FRAGMENTS: &[u8; 2*217] = include_bytes!("fragment-signs.bin");
+fn special_fragment(s: &Shot,r: Rect) -> Option<&'static str> {
+    if r.h<38 || r.x<0 || r.y<0 || r.x+r.w>s.width as i32 || r.y+r.h>s.height as i32 {return None;}
+    let wide=r.w.abs_diff(2*r.h)<=2;
+    if !wide && r.w.abs_diff(r.h)>2{return None;}
+    let row=&FRAGMENTS[217*usize::from(wide)..];
+    let mut p=Paint::default();
+    let sig:Signature=std::array::from_fn(|i|u64::from_le_bytes(row[25+8*i..33+8*i].try_into().unwrap()));
+    let centre=project(s,r,0,0,Some(&mut p));
+    if p.n<18 || distance(&centre,&sig)>540{return None;}
+    let (sat,hue)=p.read();
+    if sat<8 || sat.abs_diff(row[0])>18 || hue_error(&hue,row[1..25].try_into().unwrap())>164{return None;}
+    let step=((r.h+56)/112).max(1);
+    let mut best=[u32::MAX;3];
+    for y in -2..=2 {
+        for x in -2..=2 {
+            let delta=distance(&sig,&project(s,r,x*step,y*step,None));
+            if delta<best[2]{best[2]=delta;best.sort_unstable();}
+        }
+    }
+    if best[0]>337 || best[2]>445 {return None}
+    Some(if wide{"Head of the King"}else{"Raven's Reflection"})
+}
+
 pub fn read(s: &Shot, r: Rect) -> Option<&'static str> {
-    identify(s, r).or_else(|| crate::loose_orbs::identify(s, r))
+    identify(s, r).or_else(|| crate::loose_orbs::identify(s, r)).or_else(|| special_fragment(s,r))
 }
 pub fn confirm(s: &Shot, mut tab: crate::stash::Stash) -> crate::stash::Stash {
     for cell in &mut tab.cells {

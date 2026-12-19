@@ -254,7 +254,7 @@ impl Panel {
                 if self.browsing {
                     "No saved rumours in this league"
                 } else {
-                    "No readable rumours"
+                    "No observations yet"
                 },
             );
             text(
@@ -264,7 +264,7 @@ impl Panel {
                 14,
                 400,
                 PAPER,
-                "Use your Rumours shortcut on an island tooltip.",
+                "Use the shortcut over an island tooltip to add one.",
             );
         }
         let mut y = self.bottom();

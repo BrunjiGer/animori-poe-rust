@@ -38,7 +38,7 @@ impl Pose {
 fn complete(s: &Shot, r: Rect) -> bool {
     r.x >= 0 && r.y >= 0 && r.x + r.w <= s.width as i32 && r.y + r.h <= s.height as i32
 }
-fn edge(s: &Shot, r: Rect, scale: f64) -> i32 {
+pub(crate) fn edge(s: &Shot, r: Rect, scale: f64) -> i32 {
     visible_edges(s, r, scale, false)
 }
 fn visible_edges(s: &Shot, r: Rect, scale: f64, clipped_top: bool) -> i32 {
@@ -273,7 +273,10 @@ fn collect(s: &Shot, tab: &Tab, p: Pose) -> Stash {
         }
         let verified = edge(s, r, p.scale) >= 2;
         let name = (verified && !c.4.is_empty()).then(|| c.4.clone());
-        let qty = if verified
+        let qty = if verified && c.2==140 && c.3==70 && r.w.abs_diff(2*r.h)<=2 {
+            // Wide well: the quantity is anchored to the top-left, independent of art aspect.
+            specialist_count(s,Rect{w:r.h,..r},p.scale)
+        } else if verified
             && r.w.abs_diff(r.h) <= 2
             && c.2 <= 70
             && !(c.2 == 64 && blocked_line(s, r))
@@ -295,6 +298,7 @@ fn collect(s: &Shot, tab: &Tab, p: Pose) -> Stash {
         });
         counts.push(qty);
     }
+    if tab.title=="Orbs"{crate::numerals::orb_counts(s,&cells,&mut counts,p.scale);}
     Stash {
         tab: tab.title.clone(),
         names: cells.iter().filter_map(|c| c.name.clone()).collect(),
@@ -341,7 +345,7 @@ pub fn detect(s: &Shot) -> Option<Stash> {
     }
     poses.retain(|p| (0.62..=2.55).contains(&p.scale));
     if poses.is_empty() {
-        return None;
+        return registered_panel(s);
     }
     let mut scores = vec![];
     for t in TABS.iter().chain(EARLIER.iter()) {
@@ -366,7 +370,7 @@ pub fn detect(s: &Shot) -> Option<Stash> {
     // An almost fitting preset on a cropped colour panel can be off by
     // an entire numeral across its width. Prefer independently measured
     // borders when the panel has enough occupied cells to register.
-    if matches!(tab.title.as_str(), "Essence" | "Delirium")
+    if matches!(tab.title.as_str(), "Essence" | "Delirium" | "Orbs" | "Fragments")
         && let Some(panel) = registered_panel(s)
         && panel.tab == tab.title
     {
@@ -504,10 +508,52 @@ mod tests {
 fn registration_slot(a: &Slot) -> bool {
     matches!(a.2, 64 | 70) && a.2 == a.3 && !a.5
 }
+// A sparse Fragments panel may contain only three occupied square cells.
+// Align their relative positions, then require the independent frames of
+// the empty and oversized wells too. No name is assigned by this fit.
+fn sparse_fragments(s: &Shot, cells: &[Rect]) -> Option<Stash> {
+    if !(3..=5).contains(&cells.len()) {return None;}
+    let tab=TABS.iter().find(|t|t.title=="Fragments")?;
+    let slots:Vec<_>=tab.slots.iter().filter(|a|registration_slot(a)).collect();
+    let mut best=None;
+    let mut high=0;
+    for c in cells {
+        for r in cells {
+            if r.x-c.x < 4*c.w || c.w.abs_diff(r.w)>3 { continue }
+            for &i in &slots {
+                for &j in &slots {
+                    if j.0-i.0<520 {continue}
+                    let mut scale=2.*f64::from(r.x-c.x)/f64::from(j.0-i.0);
+                    if !(0.62..=2.55).contains(&scale) ||
+                       (70.*scale-f64::from(c.w)).abs()>3. || (70.*scale-f64::from(r.w)).abs()>3. {continue}
+                    if (scale-1.).abs()<0.004 {scale=1.}
+                    let a=Pose{dx:0,dy:0,scale}.rect(i);
+                    let seed=Pose{dx:c.x-a.x,dy:c.y-a.y,scale};
+                    let close=|a:Rect,b:Rect|a.x.abs_diff(b.x)<=4&&a.y.abs_diff(b.y)<=4;
+                    if !close(seed.rect(j),*r)||!cells.iter().any(|z|z.y.abs_diff(c.y)>2*c.w as u32){continue}
+                    if !cells.iter().all(|b| slots.iter().any(|a|close(seed.rect(a),*b))){continue}
+                    for u in -2i32..=2 {
+                        for v in -2i32..=2 {
+                            let pose=Pose{dx:seed.dx+u,dy:seed.dy+v,..seed};
+                            let Some((value,n))=score(s,tab,pose)else{continue};
+                            if n<15 || value<805 || !tab.slots.iter().filter(|a|a.2>a.3).any(|a|edge(s,pose.rect(a),scale)>=3){continue}
+                            let rank=value+6*n as i32-3*(u.abs()+v.abs());
+                            if rank>high {best=Some(pose);high=rank}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|pose|layout_read(s,tab,pose))
+}
+
 fn registered_panel(s: &Shot) -> Option<Stash> {
-    let mut cells = islands(s);
+    // Registration also operates on wide game frames. The square-crop
+    // fallback below must not classify arbitrary inventory on such frames.
+    let mut cells = islands_for(s, true);
     if cells.len() < 6 {
-        return None;
+        return sparse_fragments(s,&cells);
     }
     cells.sort_by_key(|c| c.w);
     let side = cells[cells.len() / 2].w;
@@ -543,7 +589,9 @@ fn registered_panel(s: &Shot) -> Option<Stash> {
             for c in &cells {
                 let x = c.x - r.x;
                 let y = c.y - r.y;
-                if x.abs() <= side * 3 && y.abs() <= side * 5 {
+                let wide = s.width*10>s.height*12;
+                let x_limit = if wide { (s.width as i32/2).max(side*3) } else { side*3 };
+                if x >= -side*3 && x <= x_limit && y.abs() <= side * 5 {
                     votes.push((x, y));
                 }
             }
@@ -813,15 +861,24 @@ fn panel_alignment_needs_independent_frames_and_separated_positions() {
 }
 
 fn islands(s: &Shot) -> Vec<Rect> {
+    islands_for(s, false)
+}
+fn islands_for(s: &Shot, registration: bool) -> Vec<Rect> {
     let (w, h) = (s.width as usize, s.height as usize);
-    if w < 350 || h < 350 || w * 10 < h * 7 || w * 10 > h * 12 || w * h > 5_000_000 {
+    let wide = w * 10 > h * 12;
+    if w < 350 || h < 350 || w * 10 < h * 7 || (wide && !registration)
+        || w * h > if wide { 10_000_000 } else { 5_000_000 } {
         return vec![];
     }
-    let mut mask = s
-        .bgra
-        .chunks_exact(4)
-        .map(|p| p[0] > 21 && 100 * u32::from(p[0]) > 165 * u32::from(p[1].max(p[2])))
-        .collect::<Vec<_>>();
+    let mut mask = vec![false; w*h];
+    // Ignore the right inventory. A registered candidate still needs
+    // multiple rows, independent bezel evidence and a unique pitch.
+    let end = if wide { (w/2 + h/4).min(w) } else { w };
+    for (row, pixels) in mask.chunks_exact_mut(w).zip(s.bgra.chunks_exact(w*4)) {
+        for (flag, p) in row[..end].iter_mut().zip(pixels.chunks_exact(4)) {
+            *flag = p[0] > 21 && 100 * u32::from(p[0]) > 165 * u32::from(p[1].max(p[2]));
+        }
+    }
     let mut cells = vec![];
     let mut stack = Vec::new();
     for seed in 0..mask.len() {
