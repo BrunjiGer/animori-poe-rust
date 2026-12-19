@@ -91,28 +91,48 @@ pub struct Reward {
     pub count_known: bool,
     pub price: Option<f64>,
 }
+pub fn reward_parts(text:&str)->(&str,Option<u32>){
+    use std::sync::LazyLock;
+    static Q:LazyLock<regex::Regex>=LazyLock::new(|| regex::Regex::new(
+        r"^(?:([0-9]{1,5}|[lIi|])\s*[xX×]\s*(.+)|(.+?)\s+[xX×]\s*([0-9]{1,5}))$").unwrap());
+    let text=text.trim();
+    if let Some(c)=Q.captures(text){
+        let raw=c.get(1).or_else(||c.get(4)).unwrap().as_str();
+        let count=raw.parse::<u32>().unwrap_or(1);
+        let name=c.get(2).or_else(||c.get(3)).unwrap().as_str().trim();
+        if (1..=10000).contains(&count)&&name.chars().next().is_some_and(char::is_alphabetic){
+            return (name,Some(count))
+        }
+    }
+    (text,None)
+}
+pub fn top_stack(lines:&[crate::scan::Line],book:&Book,now:DateTime<Utc>)->Option<usize>{
+    let mut priced=lines.iter().enumerate().filter_map(|(i,l)|{
+        let (name,n)=reward_parts(&l.text);
+        let q=crate::expedition_prices::quote(book,name,now)?;
+        let sum=q.value*f64::from(n?);
+        (q.fresh && sum.is_finite() && sum>0.).then_some((i,sum))
+    });
+    // At least two comparable stacks. Never rank a missing or stale quote.
+    let mut best=priced.next()?;
+    let mut tied=false;
+    let mut compared=false;
+    for pair in priced {
+        compared=true;
+        match best.1.total_cmp(&pair.1){
+            std::cmp::Ordering::Less=>{best=pair;tied=false;}
+            std::cmp::Ordering::Equal=>tied=true,
+            _=>{}
+        }
+    }
+    (compared&&!tied).then_some(best.0)
+}
 pub fn reward_lines(lines: &[String], book: &Book) -> Vec<Reward> {
     let mut out = Vec::new();
     for line in lines {
-        let text = line.trim();
-        let (mut count, mut name, mut counted) = (1, text, false);
-        if let Some((head, tail)) = text.split_once(' ') {
-            if let Some(n) = head
-                .strip_suffix(['x', 'X', '×'])
-                .and_then(|c| {
-                    if matches!(c, "l" | "I" | "i" | "|") {
-                        Some(1)
-                    } else {
-                        c.parse::<u32>().ok()
-                    }
-                })
-                .filter(|n| (1..=10000).contains(n))
-            {
-                count = n;
-                counted = true;
-                name = tail;
-            }
-        }
+        let (name,quantity)=reward_parts(line);
+        let count=quantity.unwrap_or(1);
+        let counted=quantity.is_some();
         if let Some((name, value)) = book.get(name) {
             out.push(Reward {
                 name: name.into(),
@@ -120,11 +140,11 @@ pub fn reward_lines(lines: &[String], book: &Book) -> Vec<Reward> {
                 count_known: counted,
                 price: Some(value * count as f64),
             });
-        } else if counted {
+        } else if counted || name.starts_with("Archaic Rune of ") || animori_market::expedition_name(name).is_some() {
             out.push(Reward {
                 name: name.into(),
                 count,
-                count_known: true,
+                count_known: counted,
                 price: None,
             });
         }
@@ -169,6 +189,9 @@ pub struct Feed {
     // aggregate Chaos-valued map used by the ledger and other price checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     primary_currency: Option<String>,
+    // Never merge provider-native pair values with the Chaos-valued index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unique_pairs: Option<crate::unique_reference::Table>,
 }
 pub struct Quote<'a> {
     pub name: &'a str,
@@ -189,7 +212,7 @@ pub struct Refresh {
     pub retained: usize,
     pub failures: Vec<Failure>,
 }
-fn age(now: DateTime<Utc>, at: DateTime<Utc>) -> Option<i64> {
+pub(crate) fn age(now: DateTime<Utc>, at: DateTime<Utc>) -> Option<i64> {
     let minutes = now.signed_duration_since(at).num_minutes();
     (minutes >= -5).then_some(minutes.max(0))
 }
@@ -205,6 +228,7 @@ impl Book {
             .copied()
             .filter(|name| {
                 self.league != league
+                    || (UNIQUE_FEEDS.contains(name) && self.feeds.get(*name).is_some_and(|f|f.unique_pairs.is_none()))
                     || self
                         .feeds
                         .get(*name)
@@ -213,6 +237,23 @@ impl Book {
                         .is_none_or(|m| m >= 90)
             })
             .collect()
+    }
+    /// A free-slot currency cannot borrow an old aggregate or a quote
+    /// belonging to another category. The caller also checks the league.
+    pub fn stash_quote(&self, name: &str, now: DateTime<Utc>) -> Option<Quote<'_>> {
+        #[cfg(feature = "review-search")]
+        if crate::stack_icons::rolled_base(name) || crate::stack_icons::unique_tablet(name) {return None}
+        #[cfg(feature = "review-search")]
+        if let Some(feed) = crate::loose_orbs::feed(name) {
+            let source = self.feeds.get(feed)?;
+            let (label, value) = source.index.get(&key(name))?;
+            let minutes = age(now, source.checked_at?)?;
+            return (minutes <= 360 && value.is_finite() && *value > 0.
+                && name.trim().eq_ignore_ascii_case(label)).then_some(Quote {
+                    name: label, value: *value, age_minutes: minutes, fresh: minutes < 90,
+                });
+        }
+        self.quote(name, now)
     }
     pub fn quote(&self, name: &str, now: DateTime<Utc>) -> Option<Quote<'_>> {
         let k = key(name);
@@ -314,7 +355,7 @@ fn lineage_overview(response: &Value, etag: Option<String>, now: DateTime<Utc>) 
     }
     if index.is_empty() { return Err("No usable Lineage quotes".into()); }
     Ok(Feed {
-        checked_at: Some(now), etag, index, primary_currency: Some(primary.into()),
+        checked_at: Some(now), etag, index, primary_currency: Some(primary.into()), unique_pairs: None,
     })
 }
 pub const UNIQUE_FEEDS: &[&str] = &[
@@ -324,11 +365,18 @@ pub const UNIQUE_FEEDS: &[&str] = &[
 const BASE_UNIQUE_PREFIX: &str = "unique-baseline:";
 impl Book {
     pub fn ritual_quote(&self, name: &str, now: DateTime<Utc>) -> Option<(Quote<'_>, bool)> {
-        self.quote(name, now).map(|q| (q, false)).or_else(|| {
-            self.quote(&format!("{BASE_UNIQUE_PREFIX}{}", key(name)), now).map(|q| (q, true))
-        })
+        if let Some(category)=crate::unique_reference::category(name){
+            let base=animori_market::ordinary_unique_base(name)?;
+            let feed=self.feeds.get(category)?;
+            let minutes=age(now,feed.checked_at?)?;
+            let (label,value)=feed.index.get(&format!("{BASE_UNIQUE_PREFIX}{}",key(name)))?;
+            if minutes>360 || label!=name || *value<=0. || !value.is_finite()
+                || !animori_market::unique_pair_in_index(name,base) {return None}
+            return Some((Quote{name:label,value:*value,age_minutes:minutes,fresh:minutes<90},true));
+        }
+        self.quote(name, now).map(|q| (q, false))
     }
-    fn unique_overview(&mut self, response: &Value) -> Result<(), String> {
+    fn unique_overview(&mut self, response: &Value, feed: &str) -> Result<(), String> {
         use std::collections::HashSet;
         let core = &response["core"];
         let scale = match core["primary"].as_str() {
@@ -343,8 +391,11 @@ impl Book {
         for row in rows {
             let Some((name, base)) = row["name"].as_str().zip(row["baseType"].as_str()) else { continue; };
             let name = name.trim();
-            let base = base.trim().to_ascii_lowercase();
-            if name.is_empty() || base.is_empty() || row["corrupted"].as_bool() != Some(false)
+            let raw_base=base.trim();
+            let base = raw_base.to_ascii_lowercase();
+            if crate::unique_reference::category(name) != Some(feed)
+                || animori_market::ordinary_unique_base(name) != Some(raw_base)
+                || !animori_market::unique_pair_in_index(name,raw_base) || name.is_empty() || base.is_empty() || row["corrupted"].as_bool() != Some(false)
                 || base.starts_with("runeforged ") || base.starts_with("runemastered ")
                 || base.starts_with("replica ") {
                 continue;
@@ -377,7 +428,8 @@ pub(crate) fn apply_feed(
         let cached = book
             .feeds
             .get_mut(feed)
-            .filter(|f| f.etag.is_some() && !f.index.is_empty())
+            .filter(|f| f.etag.is_some() && (!f.index.is_empty() || f.unique_pairs.as_ref().is_some_and(|p|!p.is_empty())))
+            .filter(|f| !UNIQUE_FEEDS.contains(&feed) || f.unique_pairs.is_some())
             .filter(|f| feed != LINEAGE_FEED || f.primary_currency.as_deref().and_then(primary_unit).is_some())
             .ok_or("304 without usable cached feed")?;
         cached.checked_at = Some(now);
@@ -391,14 +443,17 @@ pub(crate) fn apply_feed(
         let mut incoming = Book::default();
         let data = data.ok_or("No document")?;
         if UNIQUE_FEEDS.contains(&feed) {
-            incoming.unique_overview(data)?;
+            incoming.unique_overview(data, feed)?;
         } else {
             if !data["items"].is_array() || !data["lines"].is_array() {
             return Err("Invalid economy response shape".into());
         }
             incoming.exchange(data)?;
+            #[cfg(feature = "review-search")]
+            incoming.index.retain(|_, (name, _)| crate::loose_orbs::valid_quote(data, feed, name));
         }
-        if incoming.index.is_empty() {
+        let unique_pairs=UNIQUE_FEEDS.contains(&feed).then(||crate::unique_reference::parse(feed,data)).transpose()?;
+        if incoming.index.is_empty() && unique_pairs.as_ref().is_none_or(|pairs|pairs.is_empty()) {
             return Err("No usable quotes in feed".into());
         }
         if book.feeds.keys().all(|f| f == LINEAGE_FEED) {
@@ -424,6 +479,7 @@ pub(crate) fn apply_feed(
                 etag,
                 index: incoming.index,
                 primary_currency: None,
+                unique_pairs,
             },
         );
         let mut feeds: Vec<_> = book.feeds.iter().collect();
@@ -470,7 +526,7 @@ pub fn refresh(league: &str, previous: &Book, feeds: &[&'static str]) -> Refresh
         .timeout(Duration::from_secs(7))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .user_agent("AnimoriPoe/1.9-native (local economy preview)")
+        .user_agent("AnimoriPoe/1.9-native (contact: https://github.com/BrunjiGer/animori-poe-rust/issues)")
         .build();
     for (i, &feed) in feeds.iter().enumerate() {
         let failure = |status, retry_after, message: &str| Failure {
@@ -498,6 +554,7 @@ pub fn refresh(league: &str, previous: &Book, feeds: &[&'static str]) -> Refresh
                 .book
                 .feeds
                 .get(feed)
+                .filter(|f| !UNIQUE_FEEDS.contains(&feed) || f.unique_pairs.is_some())
                 .and_then(|f| f.etag.as_deref())
                 .filter(|s| s.len() <= 180)
             {
@@ -683,6 +740,17 @@ mod feed_tests {
         println!("{} exact Lineage quotes from documented feed; examples: {matched:?}",
             refreshed.book.feeds[LINEAGE_FEED].index.len());
     }
+    #[cfg(feature = "review-search")]
+    #[test]
+    fn rolled_tablet_cannot_take_a_same_name_quote() {
+        let now=Utc::now();
+        let mut book=Book::default();
+        let data=serde_json::json!({"core":{"primary":"chaos","rates":{}},"items":[{"id":"a","name":"Irradiated Tablet"}],"lines":[{"id":"a","primaryValue":3}]});
+        apply_feed(&mut book,"Currency",200,None,Some(&data),now).unwrap();
+        assert!(book.quote("Irradiated Tablet",now).is_some());
+        assert!(book.stash_quote("Irradiated Tablet",now).is_none());
+        assert!(crate::price_flow::stash_feeds("Tablets (visible page)").is_empty());
+    }
     #[test]
     fn a_partial_refresh_does_not_promote_another_feeds_or_legacy_age() {
         let now = Utc::now();
@@ -802,5 +870,27 @@ mod ritual_unique_tests {
         for name in ["Ambiguous","Variant","Corrupted","Nothing"] {
             assert!(book.ritual_quote(name, now).is_none(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod expedition_checks {
+    use super::*;
+    use crate::{scan::Line,ritual_model::Rect};
+    #[test]
+    fn choose_by_fresh_total_only(){
+        let now=Utc::now();
+        let line=|s:&str|Line{text:s.into(),rect:Rect{x:0,y:0,w:80,h:15}};
+        let mut b=Book::default();
+        b.source_at=Some(now);
+        b.index.insert("a".into(),("A".into(),1.));
+        b.index.insert("b".into(),("B".into(),3.));
+        b.feeds.insert("Currency".into(),Feed{index:b.index.clone(),checked_at:Some(now),..Default::default()});
+        let rows=[line("A × 7"),line("2 x B"),line("9x Unknown")];
+        assert_eq!(top_stack(&rows,&b,now),Some(0));
+        assert_eq!(top_stack(&[line("3x A"),line("1x B")],&b,now),None);
+        assert_eq!(top_stack(&[line("B"),line("5x A")],&b,now),None);
+        assert_eq!(top_stack(&rows,&b,now+chrono::Duration::minutes(91)),None);
+        assert!(reward_parts("0x B").1.is_none());
     }
 }

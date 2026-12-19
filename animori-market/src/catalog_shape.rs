@@ -52,13 +52,16 @@ pub(super) fn join<'a>(lines: impl IntoIterator<Item=&'a str>) -> Vec<String> {
     out
 }
 type Choice=Result<Option<(&'static str,Vec<f64>)>,BlockReason>;
-pub(super) fn literal(kind:&str,key:&str,clean:&str)->Choice {
+pub(super) fn literal(kind:&str,key:&str,clean:&str,identity:Option<(&str,&str)>)->Choice {
     let k=super::trade_key(&format!("{kind}|{key}"));
     let Some(candidates)=SHAPES.fixed.get(&k) else{return Ok(None)};
+    // Only a verified full caption can distinguish two identical fixed lines.
+    // Keep the catalogue's slot validation and never treat constants as rolls.
+    let verified=identity.and_then(|pair|super::unique_proof::exact(pair,kind,&normalize(clean)));
     let (_,values)=slots(clean);
     let mut found=None;
     for c in candidates {
-        if c.slots.len()!=values.len(){continue;}
+        if verified.is_some_and(|id| c.id!=id) || c.slots.len()!=values.len(){continue;}
         let mut variable=Vec::new();
         if !c.slots.iter().zip(&values).all(|(expected,actual)|match (expected,actual) {
             (Some(x),Some(y))=>x==y,
@@ -67,7 +70,7 @@ pub(super) fn literal(kind:&str,key:&str,clean:&str)->Choice {
         }) {continue;}
         let pair=(c.id.as_str(),variable);
         if found.as_ref().is_some_and(|f|f!=&pair)
-            || CATALOG.ids.get(&k).is_some_and(|id|id.as_deref()!=Some(pair.0)) {
+            || (verified.is_none() && CATALOG.ids.get(&k).is_some_and(|id|id.as_deref()!=Some(pair.0))) {
             return Err(BlockReason::Ambiguous);
         }
         found=Some(pair);

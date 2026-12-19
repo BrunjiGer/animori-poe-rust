@@ -24,14 +24,17 @@ struct Templates {
 }
 #[derive(Debug)]
 pub struct Ritual {
+    pub prize: Option<std::sync::Arc<Prize>>,
     pub found: Vec<String>,
+    /// Verified silhouettes without a safe variant. Never a pricing key.
+    pub families: Vec<(crate::ritual_model::Rect, &'static str)>,
     pub cells: Vec<crate::ritual_model::Cell>,
     pub placement: Option<crate::ritual_model::Rect>,
     pub corroborated: bool,
 }
 impl Ritual {
     fn unconfirmed() -> Self {
-        Self { found: Vec::new(), cells: Vec::new(), placement: None, corroborated: false }
+        Self { prize:None, families: vec![], found: Vec::new(), cells: Vec::new(), placement: None, corroborated: false }
     }
 }
 
@@ -193,5 +196,46 @@ pub(crate) fn identify_with(s: &Shot, model: bool) -> Option<Ritual> {
         cells
     });
     let found = cells.iter().filter_map(|cell| cell.name.clone()).collect();
-    Some(Ritual { found, cells, placement: grid.placement(), corroborated: true })
+    Some(Ritual { prize:None, families: vec![], found, cells, placement: grid.placement(), corroborated: true })
+}
+
+/// The graphic comes only from the user's single accepted frame. It is never
+/// persisted, bundled, sent to a service or reused for another scan.
+#[derive(Debug)]
+pub struct Prize {
+    pub name: &'static str,
+    pub pixels: Vec<u8>,
+    pub width: i32,
+    pub height: i32,
+}
+pub fn prize_name(s: &str) -> Option<&'static str> {
+    match s { "Headhunter"=>Some("Headhunter"), "Mageblood"=>Some("Mageblood"), _=>None }
+}
+#[cfg(feature="review-search")]
+pub(crate) fn confirm_belts(s: &Shot, b: &mut Ritual) {
+    let Some(grid) = b.placement.filter(|_| b.corroborated) else { return };
+    for c in &mut b.cells {
+        let Some(name) = c.name.as_deref().and_then(prize_name) else { continue };
+        let r = c.rect;
+        let proven = grid.contains(r) && r.x >= 0 && r.y >= 0 &&
+            r.x+r.w <= s.width as i32 && r.y+r.h <= s.height as i32 &&
+            (6*r.w-grid.w).abs()<=12 && (10*r.h-grid.h).abs()<=12 &&
+            r.w>=48 && r.h>=24 && r.w<=400 && r.h<=200 &&
+            !b.families.iter().any(|(area,_)|*area==r) &&
+            crate::fingerprints::strong_belt(s, r, name);
+        if !proven {
+            c.name=None;
+            b.families.retain(|(area,_)|*area!=r);
+            b.families.push((r,"Belt: check tooltip (Mageblood / Headhunter / other)"));
+            continue;
+        }
+        if b.prize.is_some(){continue}
+        let mut pixels=Vec::with_capacity((r.w*r.h*4) as usize);
+        for y in r.y..r.y+r.h {
+            let start=((y as usize*s.width as usize)+r.x as usize)*4;
+            pixels.extend_from_slice(&s.bgra[start..start+r.w as usize*4]);
+        }
+        b.prize=Some(std::sync::Arc::new(Prize{name,pixels,width:r.w,height:r.h}));
+    }
+    b.found=b.cells.iter().filter_map(|v|v.name.clone()).collect();
 }

@@ -20,6 +20,7 @@ pub struct Settings {
     #[serde(default = "default_key")]
     pub item_check_key: String,
     pub toggle_key: String,
+    pub rumour_key: String,
     pub price_unit: String,
     pub anonymous_listings: bool,
     pub hideout_shortcut: bool,
@@ -37,6 +38,7 @@ impl Default for Settings {
             trade_in_person: false,
             item_check_key: default_key(),
             toggle_key: "Alt+F".into(),
+            rumour_key: "Alt+R".into(),
             price_unit: "chaos".into(),
             anonymous_listings: false,
             hideout_shortcut: false,
@@ -186,7 +188,7 @@ impl Store {
             .file_name()
             .is_some_and(|n| n.to_string_lossy().starts_with("animori-ui-dryrun-"))
         {
-            for name in ["settings.json", "farm-ledger.json", "economy-preview.json", "tools.json", "wealth.json"] {
+            for name in ["settings.json", "farm-ledger.json", "economy-preview.json", "tools.json", "wealth.json", "islands.json", "rumour-bookmarks-v1.json", crate::unique_log::FILE] {
                 let _ = fs::remove_file(self.dir.join(name));
             }
             let _ = fs::remove_dir(&self.dir);
@@ -196,7 +198,7 @@ impl Store {
         let local = std::env::var_os("LOCALAPPDATA")
             .ok_or_else(|| io::Error::other("LOCALAPPDATA not set"))?;
         Ok(Self {
-            dir: PathBuf::from(local).join(if option_env!("ANIMORI_RELEASE_TAG").is_some() {"AnimoriPoe"} else {"AnimoriPoe-SourcePreview"}),
+            dir: PathBuf::from(local).join(if option_env!("ANIMORI_RELEASE_TAG").is_some() {"AnimoriPoe"} else {"AnimoriPoe-Review-51"}),
         })
     }
     pub fn data_dir(&self) -> &Path {
@@ -361,4 +363,15 @@ mod tests {
         assert!(checked_number("-0.1").is_none());
         assert_eq!(checked_number(" 34,5 "), Some(34.5));
     }
+}
+
+#[test]
+fn legacy_price_key_is_only_retained_data(){
+ let old:Settings=serde_json::from_str(r#"{"itemCheckKey":"Alt+E","toggleKey":"Alt+F"}"#).unwrap();
+ assert_eq!(old.rumour_key,"Alt+R");
+ let mut edited=old;edited.rumour_key="Ctrl+Shift+R".into();
+ let out=serde_json::to_string(&edited).unwrap();
+ let restored:Settings=serde_json::from_str(&out).unwrap();
+ assert_eq!(restored.rumour_key,"Ctrl+Shift+R");
+ assert_eq!(restored.item_check_key,"Alt+E");
 }

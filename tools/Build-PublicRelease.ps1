@@ -1,7 +1,8 @@
 
 param(
-  [ValidatePattern('^v1\.9\.0-preview\.[1-9][0-9]{0,8}$')][string] $Tag = 'v1.9.0-preview.50',
+  [ValidatePattern('^v1\.9\.0-preview\.[1-9][0-9]{0,8}$')][string] $Tag = 'v1.9.0-preview.51',
   [Parameter(Mandatory)][string] $Output,
+  [switch] $ScanCandidate,
   [switch] $Offline
 )
 $ErrorActionPreference = 'Stop'
@@ -42,7 +43,9 @@ try {
   $env:CARGO_ENCODED_RUSTFLAGS = $flags -join $sep
   $env:ANIMORI_RELEASE_TAG = $Tag
   Remove-Item Env:ANIMORI_SETUP_EMBED,Env:ANIMORI_EMBED_SHA256 -ErrorAction SilentlyContinue
-  & cargo build @rust --bin animori-desktop
+  $appFeatures = @()
+  if ($ScanCandidate) { $appFeatures = @('--features','review-search') }
+  & cargo build @rust --bin animori-desktop @appFeatures
   if ($LASTEXITCODE) { throw "Application build failed." }
   $app = Join-Path $out 'AnimoriPoe-App-win-x64.exe'
   Copy-Item -LiteralPath (Join-Path $target 'animori-desktop.exe') -Destination $app

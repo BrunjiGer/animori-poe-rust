@@ -55,6 +55,7 @@ pub struct Stash {
     pub tab: String,
     pub names: Vec<String>,
     pub cells: Vec<crate::ritual_model::Cell>,
+    pub counts: Vec<Option<u32>>,
 }
 pub(crate) fn root() -> PathBuf {
     // Never search a caller's current working directory, a game folder, or an author profile.
@@ -226,6 +227,7 @@ pub fn identify(s: &Shot) -> Option<Stash> {
         })
         .collect();
     Some(Stash {
+        counts:cells.iter().map(|c|crate::counts::count(s,c.rect)).collect(),
         tab: tab.kind.clone(),
         names: cells.iter().filter_map(|c| c.name.clone()).collect(),
         cells,

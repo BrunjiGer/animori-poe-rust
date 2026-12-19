@@ -5,7 +5,6 @@ use windows::{
     Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
     Media::Ocr::OcrEngine,
     Security::Cryptography::CryptographicBuffer,
-    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     core::HSTRING,
 };
 use windows_sys::Win32::{
@@ -55,14 +54,21 @@ pub unsafe fn once(game: HWND) -> Result<(crate::overlay::Frame, Shot), String> 
         let frame = if GetForegroundWindow() == game
             && BitBlt(mem, 0, 0, w, h, src, frame.origin.0, frame.origin.1, SRCCOPY) != 0
             && GetForegroundWindow() == game
+            // A DIB section is read through its pointer. Finish GDI writes
+            // before accessing it directly, including on batched drivers.
+            && GdiFlush() != 0
             && crate::overlay::matches_window_frame(game, frame)
         {
+            let mut bgra = std::slice::from_raw_parts(
+                pixels as *const u8, w as usize * h as usize * 4,
+            ).to_vec();
+            // BI_RGB's unused high byte is not an opacity channel.
+            for a in bgra.iter_mut().skip(3).step_by(4) { *a = 255; }
             Ok((frame, Shot {
                 origin: frame.origin,
                 width: w as u32,
                 height: h as u32,
-                bgra: std::slice::from_raw_parts(pixels as *const u8, w as usize * h as usize * 4)
-                    .to_vec(),
+                bgra,
             }))
         } else {
             Err("No snapshot captured. Try a focused, windowed game.".into())
@@ -113,21 +119,21 @@ pub struct Line {
     pub text: String,
     pub rect: crate::ritual_model::Rect,
 }
+#[path = "scan_worker.rs"]
+mod worker;
+pub(crate) use worker::Reader;
 pub fn recognize(shot: Shot) -> Result<Vec<Line>, String> {
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| e.to_string())?;
-    struct Apartment;
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            unsafe { RoUninitialize() }
-        }
-    }
-    let _guard = Apartment;
+    // In a replay without a worker the caller still needs a balanced
+    // apartment. On the live worker this nests inside its lifetime guard.
+    let _guard = worker::Apartment::enter()?;
     let engine = OcrEngine::TryCreateFromLanguage(
         &Language::CreateLanguage(&HSTRING::from("en-US")).map_err(|e| e.to_string())?,
     )
     .ok()
     .filter(|x| !windows::core::Interface::as_raw(x).is_null())
-    .or_else(|| OcrEngine::TryCreateFromUserProfileLanguages().ok())
+    .or_else(|| {
+        OcrEngine::TryCreateFromUserProfileLanguages().ok()
+    })
     .ok_or("Install the Windows English OCR language pack.")?;
     let limit = OcrEngine::MaxImageDimension().map_err(|e| e.to_string())?;
     let original = (shot.width, shot.height, shot.origin);
@@ -207,29 +213,128 @@ pub enum Read {
     Ritual(crate::ritual::Ritual),
     Stash(crate::stash::Stash),
     Text(Vec<Line>),
+    Recipes(Vec<Line>,Vec<crate::runeshape::Mark>),
+    Chart(crate::voyage::Chart),
 }
+pub fn stash_image(shot:&Shot)->Option<crate::stash::Stash>{
+    let fixed=crate::counts::detect(shot).or_else(||crate::fixed_tabs::detect(shot)).or_else(||crate::stash::identify(shot));
+    #[cfg(feature="review-search")]
+    // Slots may locate a crop, never identify what the player put there.
+    let fixed=fixed.or_else(||crate::fixed_tabs::recognize_crop(shot))
+        .map(|tab|crate::stack_icons::confirm(shot,tab))
+        .or_else(||crate::stack_grid::stacks(shot));
+    fixed
+}
+// Only fixed messages go to the overlay and diagnostic log. No OCR text.
+pub(crate) fn failure_notice(error: &str) -> (&'static str, &'static str) {
+    if error.starts_with("Empty capture") {
+        ("blank_frame", "Empty game image. Check windowed mode and press Alt+F again.")
+    } else if error.starts_with("Unclear recipes") {
+        ("unread_recipes", "Runeshapes unclear. Keep the runes and reward text visible, then press Alt+F.")
+    } else if error.starts_with("Ritual board") {
+        ("unconfirmed_ritual", "Ritual unclear. Show all of Favours, hide tooltips and press Alt+F.")
+    } else if error.starts_with("A category selector") {
+        ("category_selector", "Open Expedition rewards, then press Alt+F.")
+    } else if error.starts_with("No supported") {
+        ("unknown_panel", "Panel not recognized. Show the full panel and press Alt+F.")
+    } else {
+        ("ocr_failed", "Text recognition failed. Check Windows English OCR and retry Alt+F.")
+    }
+}
+#[test]
+fn failure_messages_have_no_previous_values_or_recognized_text() {
+    for (text, expected) in [
+        ("No supported panel", "unknown_panel"),
+        ("Empty capture", "blank_frame"),
+        ("Unclear recipes", "unread_recipes"),
+        ("Ritual board not confirmed", "unconfirmed_ritual"),
+        ("A category selector is open", "category_selector"),
+        ("untrusted OCR text", "ocr_failed"),
+    ] {
+        let (kind, msg) = failure_notice(text);
+        assert_eq!(kind, expected);
+        assert!(msg.contains("Alt+F") && !msg.contains("untrusted") && !msg.contains(" div"));
+    }
+}
+
 pub fn read(shot: Shot) -> Result<Read, String> {
-    if let Some(s) = crate::stash::identify(&shot) {
+    let board_read = |mut b:crate::ritual::Ritual|{
+        #[cfg(feature="review-search")]
+        crate::ritual::confirm_belts(&shot,&mut b);
+        Ok(Read::Ritual(b))
+    };
+    if let Some(s) = stash_image(&shot) {
         return Ok(Read::Stash(s));
     }
     let ritual = crate::ritual::identify(&shot);
     if ritual.as_ref().is_some_and(|r| r.corroborated) {
-        return Ok(Read::Ritual(ritual.unwrap()));
+        return board_read(ritual.unwrap());
     }
+    if ritual.is_none() && let Some((lines,marks))=crate::runeshape::read(&shot)?{return Ok(Read::Recipes(lines,marks));}
+    if ritual.is_none() && let Some(items)=crate::expedition::read(&shot){return Ok(Read::Text(items));}
     if let Some(crop) = expedition_crop(&shot) {
         return recognize(crop).map(Read::Text);
     }
     if ritual.is_some() {
         return Err("Ritual board not confirmed. Show the full rewards panel and retry.".into());
     }
-    if !crate::ritual::geometry::templates_present(){
-        let (width,height,origin)=(shot.width,shot.height,shot.origin);
-        let lines=recognize(shot)?;
-        if let Some(board)=crate::board_names::detect(&lines,width,height,origin){
-            return Ok(Read::Ritual(board));
+    let (width,height,origin)=(shot.width,shot.height,shot.origin);
+    #[cfg(feature="review-search")]
+    let lines=recognize(shot.clone())?;
+    #[cfg(not(feature="review-search"))]
+    let lines=recognize(shot)?;
+    // Preserve the compact client's stronger selection check. At larger
+    // scales, do not let the older footer-relative guess supersede an
+    // independently measured board. No change to stash / recipe priority.
+    #[cfg(feature="review-search")]
+    if width>=height {
+        if let Some(board)=crate::cropped_board::small_frame(&shot) {
+            return board_read(board);
+        }
+        if let Some(board)=crate::cropped_board::frame::detect(&shot,&lines)? {
+            return board_read(board);
         }
     }
-    Err("Ritual, Expedition or supported stash tab not detected from this frame".into())
+    if let Some(mut board)=crate::board_names::detect(&lines,width,height,origin){
+        #[cfg(feature="review-search")]
+        crate::fingerprints::read(&shot,&mut board);
+        if board.corroborated{return board_read(board);}
+    }
+    #[cfg(feature="review-search")]
+    if let Some(items)=crate::expedition::cropped_rewards(&shot,&lines){return Ok(Read::Text(items))}
+    #[cfg(feature="review-search")]
+    if let Some(board)=crate::cropped_board::detect(&shot,&lines){return board_read(board)}
+    #[cfg(feature="review-search")]
+    if let Some(chart)=crate::voyage::tooltip(&shot,&lines){return Ok(Read::Chart(chart));}
+    if let Some(chart)=crate::voyage::detect(&lines){return Ok(Read::Chart(chart));}
+    // A reward list requires either the Expedition heading or multiple
+    // different counted Expedition rewards in a narrow column.
+    if lines.iter().filter(|l|matches!(l.text.trim().to_ascii_lowercase().as_str(),"currency"|"delirium"|"breach"|"fragments"|"essences"|"soul cores"|"omens")).count()>=3{
+        return Err("A category selector is open. Show the Expedition rewards instead.".into())
+    }
+    // A title without verified rune geometry is a retry hint only.
+    // In particular, a chat mention or diagram cannot produce any prices.
+    if lines.iter().any(|l|l.text.trim().eq_ignore_ascii_case("Runeshape Combinations")){
+        return Err("Unclear recipes".into());
+    }
+    let heading=lines.iter().find(|l|matches!(l.text.trim().to_ascii_lowercase().as_str(),
+        "expedition"|"expedition rewards"|"verisium remnant"|"runeshaping"|"expedition remnant")).map(|l|l.rect);
+    let mut items=Vec::new();
+    let mut special=std::collections::HashSet::new();
+    for line in lines {
+        let (name,count)=crate::prices::reward_parts(&line.text);
+        if let Some(h)=heading{
+            if line.rect.y<h.y || (line.rect.x-h.x).abs()>h.h.max(10)*30 || line.rect.y-h.y>h.h.max(10)*48{continue}
+        }else if count.is_none(){continue}
+        if matches!(name.to_ascii_lowercase().as_str(),"adaptive alloy"|"ancient collarbone")&&count.is_some(){
+            special.insert(name.to_ascii_lowercase());
+        }else if heading.is_none() || count.is_none() && animori_market::reward_name(name).is_none(){continue}
+        items.push(line);
+    }
+    if !items.is_empty() && (heading.is_some()||special.len()>=2&&items.iter().all(|l|(l.rect.x-items[0].rect.x).abs()<l.rect.h.max(10)*5)){
+        return Ok(Read::Text(items));
+    }
+    Err("No supported Ritual, Expedition, island chart or stash panel detected".into())
 }
 fn expedition_crop(s: &Shot) -> Option<Shot> {
     static ANCHOR: std::sync::OnceLock<Option<Shot>> = std::sync::OnceLock::new();

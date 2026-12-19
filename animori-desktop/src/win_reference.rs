@@ -497,7 +497,7 @@ impl App {
 }
 
 
-const VENTOR_FILTER_PROOF:&str=r#"Item Class: Rings
+pub(super) const VENTOR_FILTER_PROOF:&str=r#"Item Class: Rings
 Rarity: Unique
 Ventor's Gamble
 Gold Ring
@@ -556,7 +556,7 @@ impl App {
 }
 
 
-const GREENTUSK_LOCAL_PROOF:&str=r#"Item Class: One Hand Swords
+pub(super) const GREENTUSK_LOCAL_PROOF:&str=r#"Item Class: One Hand Swords
 Rarity: Unique
 Greentusk
 Sanctuary Sword

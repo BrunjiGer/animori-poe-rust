@@ -11,24 +11,25 @@ pub const MANUAL: &[&str] = &[
     "Essences",
     "Fragments",
     "Verisium",
+    #[cfg(feature="review-search")]
+    "Forgemarks",
     "Delirium",
     "Abyss",
     "Runes",
     "SoulCores",
     "Idols",
 ];
-pub const RITUAL_FEEDS: &[&str] = &["Ritual", "Currency", "Fragments", "UniqueArmours", "UniqueAccessories", "UniqueWeapons", "UniqueJewels", "UniqueCharms", "UniqueFlasks", "UniqueSanctumRelics", "UniqueTablets"];
+pub const RITUAL_FEEDS: &[&str] = &["Ritual", "Idols", "Currency", "Fragments", "UniqueArmours", "UniqueAccessories", "UniqueWeapons", "UniqueJewels", "UniqueCharms", "UniqueFlasks", "UniqueSanctumRelics", "UniqueTablets"];
 // A board should not download entire unrelated categories before it can be priced.
 pub fn ritual_categories(names:&[String])->Vec<&'static str>{
-    use std::{collections::HashMap,sync::LazyLock};
-    static FEEDS:LazyLock<HashMap<String,String>>=LazyLock::new(||
-        serde_json::from_str(include_str!("unique_categories.json")).expect("checked public category keys"));
     let mut chosen=Vec::new();
     for n in names {
-        if let Some(feed)=FEEDS.get(n) {
-            if let Some(&key)=crate::prices::UNIQUE_FEEDS.iter().find(|v|**v==feed.as_str()) {
-                if !chosen.contains(&key) {chosen.push(key);}
-            }
+        if let Some(feed)=crate::unique_reference::category(n) {
+            if !chosen.contains(&feed) {chosen.push(feed);}
+        } else if n.starts_with("Idol of ") || n.ends_with(" Idol") {
+            // The economy entry can say category "Ritual" but the quote
+            // itself is returned by Idols. Do not substitute a similar name.
+            if !chosen.contains(&"Idols") {chosen.push("Idols");}
         } else if n.starts_with("Omen of ") {
             if !chosen.contains(&"Ritual") {chosen.push("Ritual");}
         } else {
@@ -45,23 +46,53 @@ fn board_only_requests_distinct_relevant_categories(){
     assert!(ritual_categories(&[]).is_empty());
     assert_eq!(ritual_categories(&["Pale Sovereign's Demand".into()]),["UniqueJewels"]);
 }
+#[test]
+fn ritual_includes_exact_idols_even_alongside_uncategorized_currency(){
+    let names=|rows:&[&str]|ritual_categories(&rows.iter().map(|s|s.to_string()).collect::<Vec<_>>());
+    assert_eq!(names(&["Idol of the Sycophant","Wolf Idol","Omen of Gambling"]),["Idols","Ritual"]);
+    for items in [["Sacred Bloom","Idol of the Sycophant"],["Idol of the Sycophant","Sacred Bloom"]] {
+        assert_eq!(names(&items).iter().filter(|&&feed|feed=="Idols").count(),1);
+    }
+}
 pub fn demand(s:&Read)->Vec<&'static str>{
     if let Read::Ritual(r)=s {return ritual_categories(&r.found)}
-    defaults(s).to_vec()
+    if let Read::Recipes(lines,_)=s && !lines.iter().any(|l|{
+        let (name,qty)=crate::prices::reward_parts(&l.text);
+        qty.is_some() && name!="Random Currency"
+    }) {return Vec::new()}
+    let mut feeds=defaults(s).to_vec();
+    #[cfg(feature="review-search")]
+    if let Read::Stash(stash) = s {
+        for feed in stash.names.iter().filter_map(|name| crate::loose_orbs::feed(name)) {
+            if !feeds.contains(&feed) { feeds.push(feed); }
+        }
+    }
+    if let Read::Text(lines)=s && lines.iter().any(|l|
+        crate::expedition_prices::is_saga(crate::prices::reward_parts(&l.text).0)) {
+        feeds.push("Ritual");
+    }
+    feeds
 }
 fn defaults(s: &Read) -> &'static [&'static str] {
     match s {
         Read::Ritual(_) => RITUAL_FEEDS,
-        Read::Text(_) => &["Expedition", "Verisium", "Currency"],
-        Read::Stash(stash) => match stash.tab.as_str() {
-            "Orbs" => &["Currency", "Fragments", "Runes", "Verisium"],
+        Read::Chart(chart)=>chart.items.feeds(),
+        Read::Text(_) | Read::Recipes(_,_) => crate::expedition_prices::REWARD_FEEDS,
+        Read::Stash(stash) => stash_feeds(&stash.tab),
+    }
+}
+pub fn stash_feeds(name:&str)->&'static [&'static str]{
+    match name {
+            "Orbs" | "Stacks only (partial)" => &["Currency", "Fragments", "Runes", "Verisium",
+                #[cfg(feature="review-search")] "Forgemarks"],
             "Essence" => &["Essences", "Currency"],
             "Delirium" => &["Delirium", "Fragments", "Currency"],
             "Breach" => &["Breach", "Fragments", "Currency"],
             "Ritual" => &["Ritual", "Fragments", "Currency"],
             "Abyss" => &["Abyss", "Ritual", "Fragments", "Currency"],
             "Expedition" => &["Expedition", "Verisium", "Currency", "Ritual", "Fragments"],
-            "Tablets" => &[
+            "Tablets (visible page)" => &[],
+            "Tablets" | "Fragments" => &[
                 "Fragments",
                 "Breach",
                 "Delirium",
@@ -69,26 +100,28 @@ fn defaults(s: &Read) -> &'static [&'static str] {
                 "Abyss",
                 "Currency",
             ],
-            "Socketable Runen" | "Socketable Runen 2" => &["Runes", "Currency"],
-            "Socketable Soul Cores" => &["SoulCores", "Currency"],
-            "Socketable Idole" => &["Idols", "Abyss", "Currency"],
-            "Socketable 5" => &["Runes", "SoulCores", "Idols", "Abyss", "Currency"],
+            "Socketable Runen" | "Runes I" | "Socketable Runen 2" | "Runes II" => &["Runes", "Currency"],
+            "Socketable Soul Cores" | "Soul Cores" => &["SoulCores", "Currency"],
+            "Socketable Idole" | "Idols" => &["Idols", "Abyss", "Currency"],
+            "Socketable 5" | "Other Augments" => &["Runes", "SoulCores", "Idols", "Abyss", "Currency"],
             _ => &["Currency"],
-        },
     }
 }
 pub fn read_count(s: &Read) -> usize {
     match s {
         Read::Ritual(r) => r.found.len(),
         Read::Stash(r) => r.names.len(),
-        Read::Text(r) => r.len(),
+        Read::Chart(c)=>c.visible,
+        Read::Text(r) | Read::Recipes(r,_) => r.len(),
     }
 }
 pub fn read_kind(s: &Read) -> &'static str {
     match s {
         Read::Ritual(_) => "ritual",
         Read::Stash(_) => "stash",
+        Read::Chart(_)=>"islands",
         Read::Text(_) => "expedition",
+        Read::Recipes(..) => "runeshape",
     }
 }
 #[derive(Debug, Clone)]

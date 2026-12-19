@@ -1,4 +1,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod counts;
+mod numerals;
+mod fixed_tabs;
+#[cfg(feature="review-search")]
+mod stack_icons;
+#[cfg(feature="review-search")]
+mod stack_grid;
+#[cfg(feature="review-search")]
+mod batch_check;
 mod desk_ink;
 mod diagnostics;
 mod compact_price;
@@ -13,9 +22,20 @@ mod parsed_card;
 mod price_flow;
 mod price_ui;
 mod prices;
-mod official_filter;
+mod unique_reference;
+mod unique_log;
+mod runeshape;
 mod ritual;
 mod board_names;
+#[cfg(feature="review-search")]
+mod fingerprints;
+#[cfg(feature="review-search")]
+mod loose_orbs;
+#[cfg(feature="review-search")]
+mod cropped_board;
+mod voyage;
+mod expedition;
+mod expedition_prices;
 mod ritual_model;
 mod ritual_proof;
 mod scan;
@@ -33,12 +53,19 @@ mod evaluate;
 mod visible_probe;
 mod window_surface;
 mod win;
+
 use serde_json::json;
 use std::{io::Read, path::PathBuf};
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        #[cfg(windows)]
+        Some("--official-trade-window" | "--trade-smoke" | "--query-stdin" | "--review-item") => Err("Manual price checking is disabled.".into()),
+        Some("--review-rumours") if args.len()==3=>{
+            let a=std::path::PathBuf::from(&args[1]);let o=std::path::PathBuf::from(&args[2]);
+            visible_probe::isolated(move|| win::review_rumours(&a,&o))
+        },
         Some("--selftest") => selftest(),
         Some("--release-channel-health") if args.len()==2 => (|| -> Result<(),String>{
             let baseline=public_release::revision(&args[1]).ok_or("Invalid preview tag.")?;
@@ -63,7 +90,6 @@ fn main() {
             detail
         }),
         Some("--public-window") if args.len()==1 => public_session::window().map_err(|e| format!("{e:#}")),
-        Some("--sound-pack-public-health") if args.len()==1 => official_filter::public_health(),
         Some("--filter-folder-health") if args.len() == 2 => (|| -> Result<(), String> {
             use std::sync::atomic::AtomicBool;
             let scan = filter_workspace::list_source_filters(std::path::Path::new(&args[1]), &AtomicBool::new(false))
@@ -72,6 +98,39 @@ fn main() {
             let loadable = scan.files.iter().filter(|entry| filter_workspace::Input::local(&entry.path).is_ok()).count();
             println!("Filter discovery: {} candidates, {account} recognized account caches, {loadable} parseable sources, {} inaccessible entries, {} linked entries skipped, {} rejected cache files, bounded={}",
                 scan.files.len(), scan.inaccessible, scan.links, scan.rejected_cache, scan.limited);
+            Ok(())
+        })(),
+        #[cfg(feature="review-search")]
+        Some("--review-png-batch") if (4..=32).contains(&args.len())=>batch_check::check(&args[1..]),
+        #[cfg(feature="review-search")]
+        Some("--wealth-icon-proof") if args.len()==2 => (|| -> Result<(),String>{
+            let frame=scan::png(std::path::Path::new(&args[1]))?;
+            let scan::Read::Stash(tab)=scan::read(frame.clone())? else {return Err("No supported stash tab".into())};
+            let cells=tab.cells.iter().zip(tab.counts.iter()).map(|(c,n)|{
+                let r=c.rect;
+                let icon=if tab.tab=="Tablets (visible page)"{stack_icons::tablet(&frame,r)}else{stack_icons::read(&frame,r)};
+                json!({"rect":[r.x,r.y,r.w,r.h],"item":c.name,"icon":icon,"qty":n})
+            }).collect::<Vec<_>>();
+            let (stacks,missing)=counts::rows(&tab);
+            let totals=stacks.iter().map(|e|(&e.name,e.qty)).collect::<std::collections::BTreeMap<_,_>>();
+            println!("{}",json!({"tab":tab.tab,"cells":cells,"totals":totals,"excluded":missing}));Ok(())
+        })(),
+        Some("--wealth-image-proof") if args.len()>=2 => (|| -> Result<(),String>{
+            let t=std::time::Instant::now();
+            let read=scan::read(scan::png(std::path::Path::new(&args[1]))?)?;let scan::Read::Stash(tab)=&read else{return Err("No known stash layout".into())};
+            let (rows,unknown)=counts::rows(&tab);
+            println!("{} · {} slots · {} units · {} excluded · {:?}",tab.tab,tab.cells.len(),rows.iter().map(|r|r.qty).sum::<u32>(),unknown.len(),t.elapsed());
+            for (cell,qty) in tab.cells.iter().zip(&tab.counts){println!("{:?} {:?} {:?}",cell.name,qty,cell.rect);}
+            if let Some(league)=args.get(2){
+                let timer=std::time::Instant::now();
+                let feeds=price_flow::demand(&read);
+                let result=prices::refresh(league,&prices::Book::default(),&feeds);
+                println!("poe.ninja · {league} · cold {:?} · failures {:?}",timer.elapsed(),result.failures);
+                let warm=std::time::Instant::now();
+                let mut snap=toolkit::Snapshot::calculate(league,&rows,&[tab.tab.clone()].into(),&result.book,chrono::Utc::now())?;snap.unread=unknown;
+                println!("Warm {:?}\n{}",warm.elapsed(),snap.report(&Default::default()));
+                println!("Rates (c/div,ex/c): {} {}",result.book.chaos_per_divine,result.book.ex_per_chaos);
+            }
             Ok(())
         })(),
         Some("--wealth-currency-proof") if args.len()==2 => (|| -> Result<(),String>{
@@ -86,7 +145,6 @@ fn main() {
             if s.excluded!=1 || s.rows[2].price.is_some(){return Err(format!("Missing expected currency quote. {} feed failures.",feed.failures.len()))}
             Ok(())
         })(),
-        Some("--sound-pack-check") => official_filter::download_check().map_err(|e|format!("{e:#}")),
         Some("--labels-selftest") => overlay::smoke(),
         Some("--ritual-proof") if args.len() == 4 => {
             let paths: Vec<_> = args[1..].iter().map(PathBuf::from).collect();
@@ -116,6 +174,7 @@ fn main() {
             if matches.len() < 2 { return Err("Not enough live quotes for this observed board.".into()); }
             Ok(())
         })(),
+        Some("--review-hotkeys")=>visible_probe::test_hotkeys(),
         Some("--window-selftest") => visible_probe::isolated(win::verify_window_surface),
         Some("--bench-fixtures") => args
             .get(1)
@@ -125,6 +184,17 @@ fn main() {
             .get(1)
             .ok_or("Expected path to fixtures".into())
             .and_then(|p| check_fixtures(std::path::Path::new(p))),
+        #[cfg(feature="review-search")]
+        Some("--ritual-layout-proof") if args.len()==2 => (|| -> Result<(),String> {
+            let scan::Read::Ritual(board) = scan::read(scan::png(std::path::Path::new(&args[1]))?)? else {
+                return Err("Expected open Ritual board".into());
+            };
+            let pane=board.placement.ok_or("Missing grid")?;
+            let cells=board.cells.iter().map(|c|serde_json::json!([c.rect.x,c.rect.y,c.rect.w,c.rect.h,c.name,c.confidence])).collect::<Vec<_>>();
+            let families=board.families.iter().map(|(r,label)|serde_json::json!([r.x,r.y,r.w,r.h,label])).collect::<Vec<_>>();
+            println!("{}",serde_json::json!({"grid":[pane.x,pane.y,pane.w,pane.h],"cells":cells,"families":families,"max_win":board.prize.as_ref().map(|p|p.name)}));
+            Ok(())
+        })(),
         Some("--scan-fixture") => args
             .get(1)
             .ok_or("PNG fixture needed".into())
@@ -133,51 +203,15 @@ fn main() {
             .map(|s| match s {
                 scan::Read::Ritual(s) if s.found.is_empty() => println!("Favours panel confirmed. No estimates: no verified identities."),
                 scan::Read::Ritual(s) => println!("Ritual\n{}", s.found.join("\n")),
+                scan::Read::Chart(c) => println!("Expedition chart\n{}",c.rows().iter().map(|r|r.2.as_str()).collect::<Vec<_>>().join("\n")),
+                scan::Read::Recipes(l,marks) => {for (line,m) in l.iter().zip(marks){println!("{} | slot {}/{} | {},{} {}x{} | wrapped {}",line.text,m.slot,m.count,m.rune.x,m.rune.y,m.rune.w,m.rune.h,m.wrapped); if let Some((n,r))=m.paired {println!("Second mark {n} | {},{} {}x{}",r.x,r.y,r.w,r.h)} }},
                 scan::Read::Text(l) => println!(
                     "{}",
                     l.into_iter().map(|r| r.text).collect::<Vec<_>>().join("\n")
                 ),
-                scan::Read::Stash(s) => println!("{}\n{}", s.tab, s.names.join("\n")),
+                scan::Read::Stash(s) => {println!("{}",s.tab);for(c,n)in s.cells.iter().zip(s.counts.iter()){println!("{} x {}",n.map_or("?".into(),|n|n.to_string()),c.name.as_deref().unwrap_or("Unknown"))}},
             }),
-        Some("--version") => {println!("Animori Poe {}",option_env!("ANIMORI_RELEASE_TAG").unwrap_or("source preview"));Ok(())},
-        Some("--review-item") if args.len()==2 => (|| -> Result<(),String> {
-            let input=std::fs::File::open(&args[1]).map_err(|e|e.to_string())?;
-            let mut text=String::new();
-            input.take(65537).read_to_string(&mut text).map_err(|e|e.to_string())?;
-            if text.len()>65536 {return Err("Item text too long".into());}
-            win::review_item(&text)
-        })(),
-        Some("--trade-smoke") => Err("Direct Trade requests disabled. Use Open on PoE Trade.".into()),
-        Some("--query-stdin") => {
-            let mut text = String::new();
-            std::io::stdin()
-                .take(64 * 1024)
-                .read_to_string(&mut text)
-                .map_err(|e| e.to_string())
-                .and_then(|_| market::item(&text))
-                .and_then(|item| {
-                    let filters: Vec<_> = item["Mods"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|m| m["Auto"] == true)
-                        .map(|m| json!({"Id":m["Id"],"Min":m["Roll"],"Max":null}))
-                        .collect();
-                    let query = market::query(&item, &filters, false, false)?;
-                    let league = args
-                        .get(1)
-                        .map(String::as_str)
-                        .unwrap_or("Conquerors of Wraeclast");
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(
-                            &json!({"item":item,"query":query,"link":market::link(league,&query)?})
-                        )
-                        .unwrap()
-                    );
-                    Ok(())
-                })
-        }
+        Some("--version") => {println!("Animori Poe {}",option_env!("ANIMORI_RELEASE_TAG").unwrap_or("1.9.0-review.51"));Ok(())},
         Some("--import-legacy") => args
             .get(1)
             .ok_or("--import-legacy requires a path".into())
@@ -332,6 +366,6 @@ fn selftest() -> Result<(), String> {
     {
         return Err("link test failed".into());
     }
-    println!("Animori native: item parse, weighted filter and trade link smoke test OK");
+    println!("Animori native: item parse, total resistance filter and trade link smoke test OK");
     Ok(())
 }

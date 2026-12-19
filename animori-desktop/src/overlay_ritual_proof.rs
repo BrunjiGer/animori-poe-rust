@@ -20,7 +20,7 @@ pub(crate) fn proof_window(
             null_mut(),
             frame,
             labels,
-            Some(Header {
+            Some(Header {recipes:vec![],prize:None,
                 at: (pane.x, pane.y),
                 caption: "Ritual · 3/3 estimated · each".into(),
                 pane: Some(pane),

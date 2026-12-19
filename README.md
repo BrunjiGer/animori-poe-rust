@@ -2,30 +2,36 @@
 
 An unofficial Windows x64 companion for Path of Exile 2, written in Rust. Download **AnimoriPoe-Setup-win-x64.exe** from [Releases](https://github.com/BrunjiGer/animori-poe-rust/releases). The app starts in the notification area. See [installation, updates and rollback](RELEASE.md).
 
-## Where the code comes from
+## Credits
 
 - [saxe78/poe2pricer](https://github.com/saxe78/poe2pricer/tree/1cfc78b83e3c87ee1a0c1176853866a1cd39f8bb) is Animori Poe's original project base. Its MIT licence and credits are preserved.
-- [Sidekick v2026.12.6](https://github.com/Sidekick-Poe/Sidekick/tree/v2026.12.6/src) informed the workflows for price checks, modifier selection, map warnings, saved searches and wealth snapshots. Animori implements those controls independently in Rust. This preview includes no Sidekick executable, source files, graphics or data.
+- [Sidekick v2026.12.6](https://github.com/Sidekick-Poe/Sidekick/tree/v2026.12.6/src) informed the workflows for price checks, modifier selection, map warnings, saved searches and wealth snapshots. The native workflows were developed independently in Rust. This preview includes no Sidekick executable, source files, graphics or data.
 
-## Preview features
+## Animori Poe .51 • Windows x64 Friend preview
 
-- **Price Check** — press Alt+E over an item. Review the full copied text, select supported modifiers and edit bounds. Use the Trade button to open the official PoE 2 search in your browser. The site supplies live offers and handles access restrictions. The app does not fetch sellers or buy items. Local poe.ninja estimates carry their own source and age.
-- **Settings → Item tools** — tune automatic modifier selection by category and rule, edit ranges, reset defaults or use compact mode. Save Waystone warning presets for different builds and keep reusable stash search patterns. A saved search shortcut copies text. You choose when to paste.
-- **Settings → Wealth Tracker** — enter rows such as `Maps | Divine Orb | 2`, select tabs and review estimates by league before saving a local snapshot. Stale and missing quotes are flagged. There is no account stash sync. **Farm Journal** remains a separate record of runs and sales.
-- **Manual scan** — Alt+F runs a single scan. Windows OCR can use visible names on supported panels. Image matching depends on separately authorized local templates. Icon-only rewards, ambiguous items and unknown prices can remain unvalued. This build does not promise full Ritual, stash or Expedition coverage.
-- **Animori Sound Pack** — choose **Download filter + sounds** to fetch the separate immutable pack, then select **Animori Sound Pack - Official** in the game's Item Filter menu and reload. A managed copy keeps edits separate. You can also choose a local filter or readable account cache. Files on disk may differ from the game's full list. There are no publishing controls or author credentials.
+**Updating from .50** — Open the tray icon, then **Settings → Advanced settings → Check for updates → Update & restart**. Confirm the launcher download. New users should run **AnimoriPoe-Setup-win-x64.exe**. The App EXE is the updater payload.
 
-## Build and verify
+- **Alt+F** takes one manual scan. Ritual Favours now checks the complete footprint of tall rewards such as staves and swords, including items beside smaller rewards. Shared appearances can show only a family or a tooltip request. MAX WIN requires a recognized prize.
+- Scan supported stash layouts and Expedition panels, including visible Runeshape recipes. Estimates use available league prices from poe.ninja. Only recognized quantities with usable prices contribute to the estimated subtotal. Missing quotes stay unknown.
+- **Alt+R** opens Rumours. **Alt+V** opens the unique journal. Seeing a reward does not establish that you obtained it.
+- Standalone Alt+E item pricing is disabled. There is no in-app filter publishing or FilterBlade synchronization. Loot filters are separate manual downloads.
 
-Use the Windows SDK, Rust MSVC and PowerShell 7. Once dependencies are cached, verification runs offline in a temporary profile.
+**Limits** — Recognition varies with layout, scale, occlusion and similar icons. Some low-resolution multi-cell items may still split or remain unread. Unique estimates may describe a base without identifying its roll. No claim of complete live Ritual coverage. Quotes are estimates and do not represent live offers.
+
+**Verification** — The Friend build matched 78 saved and transformed Ritual checks. Four saved Expedition screens yielded 8, 6, 6 and 9 rows. Clean Windows setup, a simulated update from the .50 client, rollback and preservation of test settings and Farm Journal passed before publication.
+
+**Security** — The installer and payload have no Windows Authenticode signature. The updater checks this repository's immutable release metadata and SHA-256 over HTTPS. Compare manual downloads with SHA256SUMS.txt. Do not bypass an unfamiliar security warning.
+
+Animori Poe is based on [poe2pricer](https://github.com/saxe78/poe2pricer) (MIT). [Sidekick v2026.12.6](https://github.com/Sidekick-Poe/Sidekick/tree/v2026.12.6/src) was a technical and workflow reference for the independent Rust implementation. Unofficial and unaffiliated with Grinding Gear Games.
+
+
+## Build
+
+Use Rust MSVC on Windows x64 with the Windows SDK and PowerShell 7. Run from this checkout with a fresh output directory.
 
 ```powershell
-cargo build --workspace --locked
-pwsh -NoProfile -File tools/Verify-Source.ps1
+cargo test -p animori-desktop --locked --features review-search --bin animori-desktop -- --test-threads=1
+pwsh -NoProfile -File tools/Build-PublicRelease.ps1 -Tag v1.9.0-preview.51 -ScanCandidate -Output ../preview51
 ```
 
-To run a development build explicitly, use `target/debug/animori-desktop.exe --developer-run`. It has separate settings. The public preview uses `%LOCALAPPDATA%\AnimoriPoe` and its own launcher.
-
-The offline matching index contains public Trade identifiers, hashed EN/RU modifier captions, type names and unique name/base pairs. A separate table maps unique names to price categories. They support clipboard matching and can lag a new patch. The checkout excludes raw Trade snapshots, private profiles and recognition models. Set `ANIMORI_LOCAL_RECOGNITION` only to an absolute directory of templates you are authorized to use. There is no extraction from the game.
-
-See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md) for upstream credits and earlier references. This product is not affiliated with or endorsed by Grinding Gear Games. Grinding Gear Games retains rights to Path of Exile and its art and data.
+The historical feature name `review-search` includes the numerical item matcher. The public build uses the installed launcher and the existing per-user AnimoriPoe profile. No raw screenshots, game sprites, filter exports or MP3s ship with this application. See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md).

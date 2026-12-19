@@ -19,6 +19,14 @@ pub(crate) fn is_private() -> bool {
     PRIVATE.with(|p| p.get())
 }
 pub fn isolated(f: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<(), String> {
+    own_desktop(f,0)
+}
+pub fn test_hotkeys() -> Result<(),String> {
+    // This flag applies only to a new, invisible test desktop, never to
+    // the user's input desktop. Nothing is typed or recorded.
+    own_desktop(crate::win::review_hotkeys,DESKTOP_HOOKCONTROL)
+}
+fn own_desktop(f: impl FnOnce() -> Result<(), String> + Send + 'static, extra:u32) -> Result<(), String> {
     let name: Vec<u16> = format!("AnimoriInkFixture{}", std::process::id())
         .encode_utf16()
         .chain([0])
@@ -30,7 +38,7 @@ pub fn isolated(f: impl FnOnce() -> Result<(), String> + Send + 'static) -> Resu
             null(),
             null(),
             0,
-            DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS,
+            DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | extra,
             null(),
         )
     };

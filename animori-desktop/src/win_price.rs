@@ -234,6 +234,7 @@ impl App {
     pub(super) unsafe fn build_price(&mut self, item: Value, full: &str) {
         self.item = item;
         self.raw_item = full.to_owned();
+        if self.stone() { self.tools.last_waystone = self.raw_item.clone(); }
         self.rebuild_price(false);
     }
 
@@ -376,9 +377,12 @@ impl App {
         // Only a new item check can request its aggregate economy category.
         // Do not send the item name or displace a running/queued Alt+F scan.
         if !resume && !self.fixture && !self.pricing.is_loading()
-            && let Some(feeds) = self.price_reference_feeds()
         {
-            self.request_prices(feeds, false);
+            if let Some(feeds)=self.price_reference_feeds(){
+                self.request_prices(feeds,false);
+            } else if let Some(feed)=self.current_unique_feed(){
+                self.request_prices(&[feed],false);
+            }
         }
         self.update_price_reference();
         let saved = self
@@ -498,7 +502,7 @@ impl App {
         self.place(search, 20, 568, 157, 31);
         self.c.more = self.btn("Next page", MORE_OFFERS, 184, 568, 94);
         self.place(self.c.more, 184, 568, 94, 31);
-        let trade = self.btn("Open trade site", BOPEN, 285, 568, 136);
+        let trade = self.btn("Trade in Animori", BOPEN, 285, 568, 136);
         self.place(trade, 285, 568, 136, 31);
         self.btn("Name + Base ↗", NAME_BASE_TRADE, 18, 0, 122);
         self.btn("0 item filters", CRITERIA_REVIEW, 24, 0, 242);
@@ -547,13 +551,13 @@ impl App {
         self.update_filter_count();
         self.publish_style();
         self.status(if resume {
-            "Restored filters. Search for fresh listings."
+            "Filters restored. Choose Trade in Animori."
         } else if self.fixture {
             "Preview fixtures · no market requests"
         } else if !self.settings.anonymous_listings {
-            "Open on PoE Trade for live listings."
+            "Choose Trade in Animori. GGG may ask you to sign in."
         } else {
-            "Enter opens live listings in your browser."
+            "Enter opens the GGG site in Animori."
         });
         theme::redraw(self.root);
     }
@@ -561,17 +565,18 @@ impl App {
     fn sort_price_mods(&mut self) {
         self.tooltip = self.card.as_ref().map(|card| {
             let old = tooltip_ui::lines(card, &self.item);
-            let has_attr = self.filters.iter().any(|f| f.id == "pseudo.pseudo_total_attributes");
+
             let mut rows: Vec<_> = self.filters.iter().enumerate()
                 .filter(|(i,_)| self.searchable_filter(*i))
                 .filter(|(_,f)| !CONDITIONS.iter().any(|(_,p,_)| f.id.starts_with(p))
                     && !f.id.starts_with("misc_filters.mutated:"))
-                .filter(|(_,f)| !(has_attr && f.id.starts_with("pseudo.") && f.id != "pseudo.pseudo_total_attributes"
-                    && matches!(f.id.as_str(),"pseudo.pseudo_total_strength"|"pseudo.pseudo_total_dexterity"|"pseudo.pseudo_total_intelligence")))
+
                 .map(|(i, f)| {
                     let m = &self.item["Mods"][i];
                     let raw = if let Some(v) = f.roll {
                         match f.id.as_str() {
+                            animori_market::TOTAL => format!("{v}% Total Elemental Resistance (sum)"),
+                            "sum.elemental_attacks" => format!("{v} Avg. Elemental Damage to Attacks (sum)"),
                             "type_filters.ilvl" => format!("Item Level: {v}"),
                             "req_filters.lvl" => format!("Requires Level: {v}"),
                             "equipment_filters.rune_sockets" => format!("Rune Sockets: {v}"),
@@ -591,8 +596,9 @@ impl App {
                             .or_else(|| m["Actual"].as_str().map(str::to_owned))
                             .unwrap_or_else(|| f.caption.clone())
                     };
-                    let hidden = has_attr && f.id.starts_with("explicit.") && is_single_attribute(&raw);
-                    let priority = Self::mod_priority(&f.id);
+
+                    let priority = if self.rare_gear() && f.id==animori_market::TOTAL {0}
+                        else {Self::mod_priority(&f.id)};
                     let mut text=clean_mod_caption(&raw.replace('\n'," "));
                     if let Some((source, stat)) = f.id.split_once('.') && stat.starts_with("stat_")
                         && self.filters.iter().enumerate().any(|(n, other)| {
@@ -617,7 +623,7 @@ impl App {
                             text.push_str(" · Global"),
                         _ => (),
                     }
-                    ((hidden, priority), tooltip_ui::Line { text, index: Some(i) })
+                    (priority, tooltip_ui::Line { text, index: Some(i) })
                 }).collect();
             rows.sort_by_key(|(p,_)| *p);
             let mut displayed:Vec<_>=rows.into_iter().map(|(_,r)|r).collect();
@@ -775,6 +781,11 @@ impl App {
             "Switch to Crafting Base ›"
         }
     }
+    pub(super) fn rare_gear(&self) -> bool {
+        self.item["Category"].as_str().is_some_and(|s|s.starts_with("accessory.")||s.starts_with("armour.")||s.starts_with("weapon.")) && self.item["Rare"] == true
+            && self.item["Magic"] != true && self.item["Unidentified"] != true
+            && self.profile != Profile::Craft
+    }
     fn default_price_filters(&self) -> Vec<Filter> {
         let mut picks: Vec<Filter> = self.item["Mods"]
             .as_array()
@@ -793,6 +804,7 @@ impl App {
                     false
                 } else {
                     m["Auto"] == true && !id.starts_with("misc_filters.identified:")
+                        && !(self.rare_gear() && matches!(id,animori_market::TOTAL | "sum.elemental_attacks"))
 
                 };
                 Some(Filter {
@@ -837,6 +849,26 @@ impl App {
         picks
     }
     fn prefill(&self, model: &Value, id: &str, value: Option<f64>) -> (String, String) {
+        if self.rare_gear() && (matches!(id,animori_market::TOTAL | "sum.elemental_attacks") || animori_market::attack_component(id))
+            && let Some(v)=value.filter(|v|v.is_finite()) {
+            return (v.to_string(),String::new());
+        }
+        // A socket count is a discrete selection, independent of the
+        // continuous percentage range chosen for ordinary stat rolls.
+        if matches!(id,"equipment_filters.rune_sockets" | "equipment_filters.total_augment_sockets" | "misc_filters.gem_sockets")
+            && let Some(v)=value.filter(|v|v.is_finite() && v.fract()==0.) {
+            return (v.to_string(),v.to_string());
+        }
+        // Numeric, discrete effects on a named unique must not conflate 2 and 4.
+        // Continuous rolls still follow the configured profile; the user can
+        // always edit either bound. Option IDs already encode their own variant.
+        if self.item["Unique"]==true && self.profile==Profile::Exact && !id.contains('|')
+            && let Some(v)=value.filter(|v|v.is_finite()&&v.fract()==0.)
+            && let Some(c)=model["Caption"].as_str().map(str::to_ascii_lowercase)
+            && (c.contains("effect")||c.contains("level of all")||c.contains("number of")
+                || matches!((model["Lower"].as_f64(),model["Upper"].as_f64()),(Some(lo),Some(hi)) if hi>lo&&hi-lo<=3.&&lo<=v&&v<=hi)){
+            return (v.to_string(),v.to_string());
+        }
         self.profile.defaults(model, id, value, self.item["Unique"] == true)
     }
     fn price_profiles(&self) -> &'static [Profile] {
@@ -957,10 +989,6 @@ impl App {
     }
     fn row_size(&self,row:usize) -> i32 {
         self.row_gap(row) + if self.tooltip[row].text.chars().count()>55 {34}else{compact::MOD_ROW}
-    }
-    fn grouped_hidden_rows(&self) -> usize {
-        if !self.filters.iter().any(|f| f.id=="pseudo.pseudo_total_attributes"){return 0;}
-        self.tooltip.iter().filter(|l| l.index.is_some_and(|i| self.filters[i].id.starts_with("explicit.") && is_single_attribute(&l.text))).count()
     }
     fn cultivated_index(&self)->Option<usize>{self.filters.iter().position(|f| f.id.starts_with("misc_filters.mutated:"))}
     pub(super) fn gear_condition(&self)->Option<&'static str>{
@@ -1279,7 +1307,7 @@ impl App {
         }).count()
     }
     fn compact_count(&self) -> usize {
-        let available=self.tooltip.len().saturating_sub(self.grouped_hidden_rows());
+        let available=self.tooltip.len();
         self.count_in_budget(available.min(if self.tools.prefs.compact {4} else {compact::COMPACT_MODS}), 0, 340)
     }
     fn mod_visible_count(&self) -> usize {
@@ -1354,10 +1382,6 @@ impl App {
         if self.range_edit.is_some() {
             self.close_range();
         }
-        if !self.all_mods && self.grouped_hidden_rows()>0 {
-            InvalidateRect(self.c.tooltip,null(),1);
-            return;
-        }
         self.set_mod_top(self.mod_top().saturating_add_signed(delta));
     }
 
@@ -1377,7 +1401,7 @@ impl App {
         } else {
             selected as usize
         };
-        let last=if !self.all_mods && self.grouped_hidden_rows()>0{count.saturating_sub(1)}else{self.tooltip.len()-1};
+        let last=self.tooltip.len()-1;
         let target = match key {
             VK_HOME => 0,
             VK_END => last,
@@ -1648,6 +1672,10 @@ impl App {
         (!name.is_empty() && !name.starts_with("Uncut ")).then_some(name)
     }
 
+    pub(super) fn current_unique_feed(&self)->Option<&'static str>{
+        let (name,_,_)=crate::unique_reference::identity(&self.item)?;
+        crate::unique_reference::category(name)
+    }
     pub(super) fn price_reference_feeds(&self) -> Option<&'static [&'static str]> {
         if self.lineage_name().is_some() {
             Some(&[crate::prices::LINEAGE_FEED])
@@ -1738,6 +1766,16 @@ impl App {
     // Replace only an unchanged automatic duplicate. If the player has
     // chosen or edited both life predicates, keep both as requested.
     pub(super) fn note_manual_filter(&mut self, index: usize) -> bool {
+        // A precise selection in the elemental group must be sufficient
+        // on its own. Keep deliberate edits and do not turn automatic life,
+        // resistance or sum prefills into additional hard constraints.
+        if self.rare_gear() && self.filters.get(index).is_some_and(|f| f.enabled
+            && (matches!(f.id.as_str(),animori_market::TOTAL | "sum.elemental_attacks")
+                || animori_market::attack_component(&f.id))) {
+            for (i,other) in self.filters.iter_mut().enumerate() {
+                if i!=index && !other.manual { other.enabled=false; }
+            }
+        }
         let Some(f)=self.filters.get_mut(index) else {return false;};
         f.manual = true;
         if !f.enabled || f.id != "explicit.stat_3299347043" || f.low.is_empty() || !f.high.is_empty() {
@@ -1807,13 +1845,15 @@ impl App {
             return;
         }
         let changed = self.save_range_fields();
+        let aggregate = self.rare_gear() &&
+            matches!(self.filters[index].id.as_str(),animori_market::TOTAL | "sum.elemental_attacks");
         let f = &mut self.filters[index];
         let numeric = f.roll.is_some();
         if edit_only && !numeric {
             return;
         }
         let replaced = if !edit_only {
-            f.enabled = !f.enabled;
+            f.enabled = !f.enabled || (aggregate && !f.manual);
             self.note_manual_filter(index)
         } else { false };
         let enable_editor = numeric && edit_only;
@@ -1830,6 +1870,12 @@ impl App {
             self.invalidate();
         } else if changed || !edit_only {
             self.refresh_comparison_matches();
+        }
+        if aggregate && !edit_only && self.filters[index].enabled {
+            match self.current_trade_link() {
+                Ok(_) => self.status("Sum selected. Live listings on Trade only."),
+                Err(e) => self.status(&e),
+            }
         }
         if replaced {
             show(self.c.no_offers,"Your explicit Life filter replaces the preset Total Life.");
@@ -1918,6 +1964,7 @@ impl App {
             f.low=lo;
             f.high=hi;
             f.enabled=false;
+            f.manual=false;
         }
         self.update_rarity();
         self.update_filter_count();
@@ -2284,7 +2331,7 @@ impl App {
             } else if market::unique_index(&self.item) == market::UniqueIndex::Unverified {
                 "Try the exact name and base on PoE Trade. This pair is not in the saved catalog."
             } else if !self.fixture {
-                "In-app live listings unavailable. Choose your filters, then use Open on PoE Trade."
+                "Choose filters and open Trade in Animori. The official site may require sign-in."
             } else if !self.tooltip.is_empty() {
                 "Choose criteria and run a search."
             } else if self.item["Unidentified"] == true {
@@ -2383,7 +2430,7 @@ impl App {
     pub(super) unsafe fn sync_page_button(&self) {
         self.advanced_caption();
         if !self.offer_opt_in_pending && (self.fixture || self.settings.anonymous_listings) {
-            show(GetDlgItem(self.root, BCHECK), if !self.fixture{"Trade"}else if self.offer_window.is_some() {"Refresh"} else {"Search listings"});
+            show(GetDlgItem(self.root, BCHECK), if !self.fixture{"Browser"}else if self.offer_window.is_some() {"Refresh"} else {"Search listings"});
         }
         let page = (self.cursor.is_some() || self.recovery.is_some()) && !self.price_advanced;
         show(self.c.more, match self.recovery {
@@ -3426,15 +3473,15 @@ pub(super) unsafe fn prove_mod_wheel(root: HWND, rare: bool) -> anyhow::Result<(
         ALL_MODS as usize,
         GetDlgItem(root, ALL_MODS) as isize,
     );
-    let (changed_rows, expanded_now, grouped) = APP.with(|a| {
+    let changed_rows = APP.with(|a| {
         let a=a.borrow();
         let g=a.as_ref().unwrap();
-        (g.mod_visible_count(),g.all_mods,g.grouped_hidden_rows()>0)
+        g.mod_visible_count()
     });
     // The Show/Collapse control intentionally returns to the first row.
     // Count the real height-budgeted full rows, not the theoretical cap.
     inspect(0, changed_rows)?;
-    let scroll_limit=if grouped && !expanded_now {0}else{n-changed_rows};
+    let scroll_limit=n-changed_rows;
     wheel(-120)?;
     inspect(scroll_limit.min(2),changed_rows)?;
     wheel(120)?;

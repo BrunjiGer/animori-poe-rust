@@ -42,14 +42,34 @@ use windows_sys::Win32::{
 
 use crate::tray;
 use crate::evaluate::app_metric;
+pub(crate) const RECIPE_CLICK:u32=WM_APP+121;
 const HIDE_LABELS: u32 = WM_APP + 21;
-const HIDEOUT: u32 = WM_APP + 22;
 const DISMISS_PRICE: u32 = WM_APP + 40;
 const OFFER_PREVIEW: u32 = WM_APP + 73;
 const OFFER_HOVER: u32 = WM_APP + 78;
 const TRAY_RETRY: usize = 91;
 const SCAN_WATCH: usize = 92;
 const PIN_WATCH: usize = 93;
+pub fn review_rumours(input:&Path,out:&Path)->Result<(),String>{unsafe{rumours::review(input,out)}}
+#[path="win_rumours.rs"]
+mod rumours;
+#[path="win_uniques.rs"]
+mod uniques;
+const V_KEY:isize=(1<<16)|b'V' as isize;
+const OPEN_UNIQUES:u32=WM_APP+190;
+const RUMOURS:u32=WM_APP+189;
+const R_KEY:isize=(1<<16)|b'R' as isize;
+static KEY_RUMOUR: AtomicIsize = AtomicIsize::new(R_KEY);
+const BUSY_KEY:&str="Rumours shortcut unavailable. Change it in Settings. Check NVIDIA Statistics.";
+// A short reservation probes Windows conflicts, then immediately releases
+// the key. The foreground-gated hook remains the only source of actions.
+unsafe fn probe_rumour(h:HWND,key:isize)->bool{
+    if key<=0 || matches!(key,E_KEY|V_KEY|0x30050) {return false}
+    let mask=(key>>16) as u32;
+    if RegisterHotKey(h,0x48b1,mask|MOD_NOREPEAT,(key&0xffff)as u32)==0{return false}
+    UnregisterHotKey(h,0x48b1)!=0
+}
+const E_KEY:isize=(1<<16)|b'E' as isize;
 const PRICE: u32 = WM_APP + 1;
 const SCAN: u32 = WM_APP + 2;
 const FARM: u32 = WM_APP + 3;
@@ -61,6 +81,7 @@ const BOPEN: i32 = 103;
 const UI_MODE: i32 = 104;
 const BSAVE: i32 = 105;
 const BADD: i32 = 106;
+const BACK_TO_LIST:i32=3061;
 const BREFRESH: i32 = 107;
 const BQUIT: i32 = 108;
 const LIST: i32 = 109;
@@ -77,19 +98,18 @@ const BCLOSE: i32 = 119;
 const BADVANCED: i32 = 120;
 const BQUOTE: i32 = 121;
 const HOME_ROWS: i32 = 251;
+const BOOKMARK: i32 = 253;
 const FARM_ROWS: i32 = 252;
 const STATUS_TIMER: usize = 40;
 const PUBLIC_CHECK_DONE: u32 = WM_APP + 96;
 const UPDATE_PUBLIC: i32 = 289;
 const ROLLBACK_PUBLIC: i32 = 290;
 const STARTUP_TOGGLE: i32 = 115;
-const TID: usize = 23;
 const BST_CHECKED: u32 = 1;
 static MAIN: AtomicIsize = AtomicIsize::new(0);
-static KEY_PRICE: AtomicIsize = AtomicIsize::new((1 << 16) | b'E' as isize);
+
 static KEY_SCAN: AtomicIsize = AtomicIsize::new((1 << 16) | b'F' as isize);
 static HELD: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
-static KEY_HIDEOUT: AtomicBool = AtomicBool::new(false);
 pub static PAINT_COUNT: AtomicUsize = AtomicUsize::new(0);
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 
@@ -105,6 +125,7 @@ pub(crate) struct Filter {
 }
 #[derive(Clone, Copy)]
 enum Mode {
+    Uniques,
     Tools,
     Filters,
     Home,
@@ -113,12 +134,40 @@ enum Mode {
     Farm,
 }
 struct ScanJob {
+    league: String,
+    rumour_only: bool,
     ticket: usize,
     game: HWND,
     started: Instant,
     bounds: crate::overlay::Frame,
     rx: mpsc::Receiver<(crate::overlay::Frame, Result<crate::scan::Read, String>)>,
 }
+impl ScanJob {
+    fn accepts(&self, result: crate::overlay::Frame, league: &str, current: bool) -> bool {
+        self.league == league && self.bounds == result
+            && self.started.elapsed() < Duration::from_secs(6) && current
+    }
+}
+
+#[test]
+fn delayed_frames_cannot_replace_the_ledger_or_rumours() {
+    let b = crate::overlay::Frame {origin: (400, 175), width: 944, height: 971, dpi: 96};
+    let mut job = ScanJob { league: "L".into(), ticket: 1, game: null_mut(),
+        started: Instant::now(), bounds: b, rx: mpsc::channel().1, rumour_only: false };
+    for tab in [false, true] {
+        job.rumour_only = tab;
+        job.started = Instant::now();
+        assert!(job.accepts(b, "L", true));
+        assert!(!job.accepts(b, "L", false));
+        assert!(!job.accepts(b, "Standard", true));
+        assert!(!job.accepts(crate::overlay::Frame { origin: (0, 0), ..b }, "L", true));
+        assert!(!job.accepts(crate::overlay::Frame { dpi: 144, ..b }, "L", true));
+        assert!(!job.accepts(crate::overlay::Frame { width: 945, ..b }, "L", true));
+        job.started -= Duration::from_secs(7);
+        assert!(!job.accepts(b, "L", true));
+    }
+}
+
 struct SameSnapshot {
     ticket: usize,
     game: HWND,
@@ -139,12 +188,6 @@ struct OfferWindow {
     total: usize,
     considered: usize,
     available: usize,
-}
-struct Pending {
-    game: HWND,
-    key: u32,
-    ticks: u16,
-    sequence: Option<u32>,
 }
 struct Controls {
     children: Vec<HWND>,
@@ -243,6 +286,8 @@ impl Default for Controls {
     }
 }
 struct App {
+    chain:crate::runeshape::Chain,
+    unique_view: uniques::View,
     root: HWND,
     font: HFONT,
     dpi: f64,
@@ -279,7 +324,6 @@ struct App {
     c: Controls,
     item: Value,
     filters: Vec<Filter>,
-    pending: Option<Pending>,
     scan_mouse: HHOOK,
     return_to: HWND,
     market: Option<mpsc::Receiver<Result<market::Results, market::MarketError>>>,
@@ -302,10 +346,14 @@ struct App {
     price_placement: Option<RECT>,
     price_work_area: Option<RECT>,
     fixture_work_area: Option<RECT>,
+    reader: Option<crate::scan::Reader>,
     scan: Option<ScanJob>,
     prices_update: Option<PriceJob>,
     pricing: crate::price_flow::Flow,
     latest_scan: Option<SameSnapshot>,
+    // A notice can be dismissed but has no Read and cannot be repriced.
+    win_card: Option<std::sync::Arc<crate::ritual::Prize>>,
+    scan_notice: Option<(HWND, usize, crate::overlay::Frame)>,
     diag: Option<crate::diagnostics::Diagnostics>,
     book: crate::prices::Book,
     fixture: bool,
@@ -402,26 +450,14 @@ unsafe extern "system" fn hook(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT 
                     | ((down(VK_CONTROL) as isize) << 1)
                     | ((down(VK_SHIFT) as isize) << 2);
                 let id = (flags << 16) | vk;
-                let check=shortcut(flags,vk);
-                let cmd = if check != 0 {check
-                } else if let Some(index)=tools::bound(id) {
-                    tools::FIRE+index as u32
-                } else if id == ((3 << 16) | b'P' as isize) {
-                    FARM
-                } else if flags == 0
-                    && vk == VK_F5 as isize
-                    && KEY_HIDEOUT.load(Ordering::Relaxed)
-                    && crate::hideout::idle_modifiers(|k| down(k))
-                {
-                    HIDEOUT
-                } else {
-                    0
-                };
+                let cmd=key_command(flags,vk);
                 if cmd != 0 && !(down(VK_RMENU) && down(VK_LCONTROL)) {
                     let game = game_window();
                     if !game.is_null() {
                         if !repeated {
-                            PostMessageW(hwnd(), cmd, vk as usize, game as isize);
+                            let key=if tools::is_search(cmd) {id} else {vk};
+                            let key=key as usize;
+                            PostMessageW(hwnd(), cmd, key, game as isize);
                         }
                         return 1;
                     }
@@ -444,48 +480,38 @@ unsafe fn dismiss_scan_input() {
     }
 }
 unsafe extern "system" fn mouse_observer(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
-    if code >= 0 && data != 0 && crate::scan_events::click(msg as u32)
+    if code >= 0 && data != 0 && (crate::scan_events::click(msg as u32) || (matches!(msg as u32,WM_MOUSEWHEEL|WM_MOUSEHWHEEL) && crate::overlay::recipes::interactive()))
         && (*(data as *const MSLLHOOKSTRUCT)).flags & LLMHF_INJECTED == 0
     {
-        dismiss_scan_input();
+        let point=(*(data as *const MSLLHOOKSTRUCT)).pt;
+        if msg as u32!=WM_LBUTTONDOWN || !crate::overlay::recipes::owns_point(point){
+            dismiss_scan_input();
+        }
     }
     CallNextHookEx(null_mut(), code, msg, data)
 }
 
-unsafe fn copy_key() -> bool {
-    let make = |key, flags| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: key,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let input = [
-        make(VK_CONTROL, 0),
-        make(b'C' as u16, 0),
-        make(b'C' as u16, KEYEVENTF_KEYUP),
-        make(VK_CONTROL, KEYEVENTF_KEYUP),
-    ];
-    SendInput(
-        input.len() as u32,
-        input.as_ptr(),
-        std::mem::size_of::<INPUT>() as i32,
-    ) == input.len() as u32
+// Resolve shortcuts with their modifier bits intact. A queued search
+// needs to be checked again after an edit, deletion or reassignment.
+fn key_command(flags:isize, vk:isize) -> u32 {
+    let id=(flags<<16)|vk;
+    let check=shortcut(flags,vk);
+    if id==E_KEY {0}
+    else if check!=0 {check}
+    else if let Some(index)=tools::bound(id) {tools::FIRE+index as u32}
+    else if id==((3<<16)|b'P' as isize) {FARM}
+    else {0}
 }
 fn shortcut(flags:isize,vk:isize) -> u32 {
     let id=(flags<<16)|vk;
-    if id==KEY_PRICE.load(Ordering::Relaxed){PRICE}
+    if id==V_KEY {OPEN_UNIQUES}
+    else if flags!=0 && id==KEY_RUMOUR.load(Ordering::Relaxed) {RUMOURS}
     else if id==KEY_SCAN.load(Ordering::Relaxed){SCAN}
     else {0}
 }
 fn copied_item(text:Option<String>)->Result<(Value,String),String>{
-    text.ok_or_else(|| "Clipboard unavailable. Try again.".to_owned())
-        .and_then(|s| market::item(&s).map(|i| (i, s)))
+    text.ok_or_else(|| "Clipboard unavailable. Copy the item with Ctrl+C and try again.".to_owned())
+        .and_then(|s| market::item(&s).map(|i| (i, s)).map_err(|_| "Copy an item with Ctrl+C before using the price hotkey.".to_owned()))
 }
 unsafe fn clipboard(h: HWND) -> Option<String> {
     // One attempt per manually requested action; borrowed memory is not retained.
@@ -685,6 +711,254 @@ impl App {
             ShowWindow(self.root, SW_HIDE);
         }
     }
+    unsafe fn saved_scan_review(&mut self,scene:&str)->Result<(),String>{
+        if !self.fixture||!crate::visible_probe::is_private()||shortcut(1,b'F' as isize)!=SCAN{
+            return Err("Review requires isolated Alt+F routing.".into())
+        }
+        let path=std::env::var_os(match scene{
+            "scan-islands"|"scan-islands-owned"|"scan-islands-history"=>"ANIMORI_REVIEW_CHART",
+            "scan-ritual"=>"ANIMORI_REVIEW_BOARD",
+            "scan-stash"=>"ANIMORI_REVIEW_STASH",
+            _=>"ANIMORI_REVIEW_EXPEDITION"
+        }).ok_or("Supply the review screenshot.")?;
+        let shot=crate::scan::png(std::path::Path::new(&path))?;
+        let read=crate::scan::read(shot.clone())?;
+        self.book=Default::default();
+        self.settings.overlay_floor=0.;
+        let feeds=crate::price_flow::demand(&read);
+        // Private-desktop replay only. Reuse a dated cache across the archived
+        // PNGs without new network calls or changing the original feed ages.
+        if let Some(path)=std::env::var_os("ANIMORI_REVIEW_BOOK") {
+            let path=std::path::Path::new(&path);
+            if !path.is_absolute(){return Err("Expected an absolute review cache path".into())}
+            self.book=crate::store::read(path).map_err(|e|e.to_string())?;
+            if self.book.league!=self.settings.league(){return Err("Review league mismatch".into())}
+            println!("Offline cache replay · {} · {:?}",self.book.league,self.book.source_at);
+        }else if !feeds.is_empty(){
+            let refresh=crate::prices::refresh(self.settings.league(),&self.book,&feeds);
+            println!("poe.ninja {:?}, {} updated, {} unavailable",feeds,refresh.updated,refresh.failures.len());
+            self.book=refresh.book;
+        }
+        // Review only. A separate, saved goal proves conditional ranking.
+        // No claim of a real path or in-game adjacency is made by this test.
+        if scene=="scan-expedition" && let Some(f)=std::env::var_os("ANIMORI_REVIEW_GOAL"){
+            let goal=crate::scan::read(crate::scan::png(std::path::Path::new(&f))?)?;
+            let crate::scan::Read::Recipes(lines,_) = &goal else{return Err("Expected a saved goal".into())};
+            if lines.len()!=1{return Err("Review goal must be a single known recipe.".into())}
+            let at=chrono::Utc::now();
+            self.remember_scan_read(&goal,at);
+            let name=crate::prices::reward_parts(&lines[0].text).0;
+            self.chain.pin(name,at)?;
+            println!("Conditional next goal: {name}. Link assumed for offline comparison only.");
+        }
+        self.remember_scan_read(&read,chrono::Utc::now());
+        let (labels,header)=self.scan_display(&read);
+        println!("Alt+F saved screenshot through scan, overlays and ledger. {} · {} labels",header.caption,labels.len());
+        if !header.recipes.is_empty() && crate::visible_probe::is_private(){
+            if let Some(out)=std::env::var_os("ANIMORI_REVIEW_RECIPE_PNG"){
+                let (_,proof)=self.scan_display(&read);
+                crate::overlay::recipe_preview(&shot,proof,std::path::Path::new(&out))?;
+            }
+        }
+        for hint in &header.recipes{println!("Carry {},{} / {} / {} / {}",hint.rune.x,hint.rune.y,hint.caption,hint.risk,hint.note);}
+        for label in &labels {println!("Overlay · {}",label.caption);}
+        for r in &self.sheet.rows{println!("{} qty={:?} price={:?} stale={:?}",r.name,r.qty,r.price,r.stale);}
+        if self.sheet.rows.is_empty() {
+            if scene=="scan-stash" && matches!(&read, crate::scan::Read::Stash(s) if s.cells.is_empty() && !s.tab.is_empty())
+                && labels.is_empty() && header.caption.contains("no subtotal") {
+                println!("Empty layout only. No inventory or price verified.");
+            } else {
+                return Err("No confirmed rows".into());
+            }
+        }
+        self.home();
+        if let crate::scan::Read::Recipes(_,marks)=&read && marks.iter().any(|m|m.paired.is_some()) {
+            for c in &self.chain.observed {println!("Dual {} x{:?} / {}",c.name,c.qty,c.positions());}
+            if !self.chain.active(self.settings.league()).is_empty() { return Err("Unexpected automatic transfer".into()); }
+        }
+        if let crate::scan::Read::Recipes(_,marks)=&read && marks.iter().all(|m|m.carried().is_some()) {
+            SendMessageW(self.c.table,LB_SETCURSEL,0,0);
+            self.command(HOME_ROWS,LBN_SELCHANGE as usize);
+            for c in &self.chain.observed{println!("Slots {} / {}",c.name,c.positions());}
+            self.command(BREFRESH,0);
+            self.command(BREFRESH,0);
+            if self.chain.active(self.settings.league()).len()!=1{return Err("Must record one choice only".into());}
+            self.command(6988,0);
+            if !self.chain.active(self.settings.league()).is_empty(){return Err("Could not clear chain".into())}
+            self.refresh_sheet();
+            println!("Ledger selection + duplicate refusal + chain reset verified");
+        }
+        if let Some(card)=self.win_card.clone(){
+            self.command(BACK_TO_LIST,0);
+            if self.win_card.is_some() || self.sheet.rows.is_empty() || self.c.table.is_null() {return Err("Reward list was not restored".into());}
+            self.win_card=Some(card);
+            self.home();
+            println!("MAX WIN and return to list verified");
+        }
+        if scene=="scan-islands-history" {
+            // Two offline rasters. The chosen point and Saga membership are
+            // synthetic test inputs, never inferred from matching pixels.
+            let path=std::env::var_os("ANIMORI_REVIEW_PRIOR_CHART").ok_or("Supply a prior chart")?;
+            let crate::scan::Read::Chart(mut prior)=crate::scan::read(crate::scan::png(std::path::Path::new(&path))?)?
+                else {return Err("Prior screenshot is not a chart".into())};
+            let crate::scan::Read::Chart(ref current)=read else{return Err("Expected current chart".into())};
+            let key=crate::voyage::notebook::Scope::new(self.settings.league(),"Test point","Olroth + Medved").map_err(|e|e.to_string())?;
+            prior.save_at(self.store.data_dir(),key.clone()).map_err(|e|e.to_string())?;
+            self.home();
+            SendMessageW(self.c.a,CB_SETCURSEL,1,0);
+            let index=crate::voyage::notebook::choices().iter().position(|s|*s==key.sagas).ok_or("Set missing")?;
+            SendMessageW(self.c.b,CB_SETCURSEL,index,0);
+            self.command(BOOKMARK,0);
+            let (_,merged)=self.sheet.chart.as_ref().ok_or("No merged chart")?;
+            let count=prior.rows().into_iter().chain(current.rows()).map(|r|r.2.split(" · ").next().unwrap().to_string()).collect::<std::collections::HashSet<_>>().len();
+            if merged.scope.as_ref()!=Some(&key)||merged.stops.len()!=count||merged.overlay_rows().count()!=current.visible {
+                return Err("Incorrect grouping or historical overlay label".into())
+            }
+            println!("Synthetic point and Saga assignment. {} prior, {} visible, {} unique, {} overlay labels.",prior.visible,current.visible,count,merged.overlay_rows().count());
+            for row in &self.sheet.rows{println!("Ledger: {}",row.name);}
+        }
+        if scene=="scan-islands-owned" {
+            let crate::scan::Read::Chart(ref snapshot)=read else{return Err("Expected island routes".into())};
+            // Real controls on the private desktop. No preselected Saga set.
+            let press=|app:&mut Self|app.command(BOOKMARK,0);
+            press(self);
+            if self.sheet.chart.as_ref().is_none_or(|(_,c)|c.scope.is_some()) {return Err("Unconfirmed save".into())}
+            show(self.c.a,"Review point");
+            SendMessageW(self.c.b,CB_SETCURSEL,1,0);
+            press(self);
+            let scope=self.sheet.chart.as_ref().and_then(|(_,c)|c.scope.clone()).ok_or("Save scan failed")?;
+            if scope.point!="Review point"||scope.sagas!=crate::voyage::notebook::NONE{return Err("Wrong bookmark".into())}
+            let slot=*snapshot.display_order().first().ok_or("No routes")?;
+            let prior=snapshot.held(slot).ok_or("Missing selection")?;
+            let verify=|app:&Self,expected:bool|->Result<(),String>{
+                let mut again=snapshot.clone();
+                again.save_at(app.store.data_dir(),scope.clone()).map_err(|e|e.to_string())?;
+                if again.held(slot)!=Some(expected){return Err("Wrong persisted rumour ownership".into())}
+                Ok(())
+            };
+            for action in 0..3{
+                let (_,chart)=self.sheet.chart.as_ref().ok_or("No saved chart")?;
+                let pos=chart.display_order().iter().position(|v|*v==slot).ok_or("Lost route after sorting")?;
+                SendMessageW(self.c.table,LB_SETCURSEL,pos,0);
+                self.command(HOME_ROWS,LBN_SELCHANGE as usize);
+                if IsWindowEnabled(GetDlgItem(self.root,BREFRESH))==0{return Err("Ownership control inaccessible".into())}
+                if action==1{self.command(HOME_ROWS,LBN_DBLCLK as usize);}
+                else{self.command(BREFRESH,0);}
+                verify(self,if action==1{prior}else{!prior})?;
+            }
+            let saved=std::mem::take(&mut self.sheet);
+            self.home();
+            SendMessageW(self.c.b,CB_SETCURSEL,1,0);
+            press(self);
+            let (_,loaded)=self.sheet.chart.as_ref().ok_or("Could not reopen bookmark")?;
+            if loaded.visible!=0||loaded.overlay_rows().next().is_some()||loaded.stops.len()!=snapshot.visible||loaded.scope.as_ref()!=Some(&scope){
+                return Err("Wrong recalled chart".into())
+            }
+            self.sheet=saved;
+            self.home();
+            println!("Unconfirmed set refused. Save scan / mark / double-click clear / re-mark / reload / Load saved. No overlay for history.");
+        }
+        Ok(())
+    }
+    unsafe fn total_proof(&mut self, scene:&str)->Result<(),String>{
+        if matches!(scene,"price-variant-2"|"price-variant-4"){
+            let n=if scene.ends_with('2'){2}else{4};
+            let raw=reference::VENTOR_FILTER_PROOF.replace("+5(0-20) to Spirit",&format!("+{n}(0-20) to Spirit"));
+            if !self.fixture || shortcut(1,b'E' as isize)!=PRICE{return Err("Alt+E not mapped".into())}
+            self.fixture=false;
+            self.settings.anonymous_listings=true;
+            let (it,full)=copied_item(Some(raw))?;
+            self.item_view(it,&full);
+            let id="explicit.stat_3981240776";
+            let row=self.tooltip.iter().position(|r|r.index.is_some_and(|i|self.filters[i].id==id&&self.filters[i].roll==Some(n as f64))).ok_or("Unknown unique roll")?;
+            self.toggle_tooltip(row,false);
+            self.toggle_tooltip(row,true);
+            show(self.c.range_min,&n.to_string());show(self.c.range_max,&n.to_string());
+            self.save_range_fields();self.close_range();
+            let query=self.current_query()?;
+            let v=&query["query"];
+            if v["name"]!="Ventor's Gamble"||v["type"]!="Gold Ring"||v["stats"][0]["filters"][0]!=json!({"id":id,"value":{"min":n,"max":n}}){return Err(query.to_string())}
+            println!("Unique integer roll; edited both bounds in Win32. URL {}",self.current_trade_link()?);
+            return Ok(())
+        }
+        let text;
+        let raw = match scene {
+            "price-sockets-2"|"price-sockets-4" => {
+                let sockets=if scene.ends_with('2') {"S S"} else {"S S S S (augmented)"};
+                text=reference::GREENTUSK_LOCAL_PROOF.replace("Item Level: 80",&format!("Sockets: {sockets}\n--------\nItem Level: 80"));
+                &text
+            }
+            "price-total-three" => "Item Class: Rings\nRarity: Rare\nLight Ring\nGold Ring\n--------\n+40% to Fire Resistance\n+40% to Cold Resistance\n+40% to Lightning Resistance",
+            "price-total-four" => "Item Class: Rings\nRarity: Rare\nAsh Ring\nGold Ring\n--------\n+30% to Fire Resistance\n+35% to Cold Resistance\n+25% to Lightning Resistance\n+10% to all Elemental Resistances",
+            "price-total-hybrid" => "Item Class: Rings\nRarity: Rare\nAsh Ring\nGold Ring\n--------\n+35% to Fire and Cold Resistances\n+20% to Lightning Resistance\n+10% to all Elemental Resistances\n+10% to Fire Resistance\n+10% to Cold Resistance\n+10% to Lightning Resistance",
+            "price-total-120" | "price-total-bounds" =>
+                "Item Class: Rings\nRarity: Rare\nAsh Coil\nGold Ring\n--------\nItem Level: 84\n--------\n+15% to all Elemental Resistances (implicit)\n--------\n+20% to Fire and Lightning Resistances\n+35% to Cold Resistance\n+26% to Chaos Resistance\n+78 to maximum Life",
+            "price-flat-25"|"price-damage-cold"|"price-damage-lightning"|"price-damage-both" => "Item Class: Rings\nRarity: Rare\nAsh Coil\nGold Ring\n--------\nAdds 2 to 18 Lightning Damage to Attacks\nAdds 10 to 20 Cold Damage to Attacks\n+34% to Cold Resistance\n+37 to maximum Life",
+            "price-greentusk" => reference::GREENTUSK_LOCAL_PROOF,
+            _=>return Err("Invalid proof".into()),
+        };
+        if !self.fixture || shortcut(1,b'E' as isize)!=PRICE {return Err("Alt+E not mapped".into());}
+        let (item,full)=copied_item(Some(raw.to_owned()))?;
+        self.fixture=false;
+        self.settings.anonymous_listings=true;
+        self.item_view(item,&full);
+        if scene.starts_with("price-damage-") || scene.starts_with("price-sockets-"){
+            let socket=scene.starts_with("price-sockets-");
+            let ids:&[&str]=match scene {
+                "price-damage-cold"=>&["explicit.stat_4067062424"],
+                "price-damage-lightning"=>&["explicit.stat_1754445556"],
+                "price-damage-both"=>&["explicit.stat_4067062424","explicit.stat_1754445556"],
+                _=>&["equipment_filters.rune_sockets"],
+            };
+            for id in ids {
+                let i=self.tooltip.iter().position(|r|r.index.is_some_and(|j|self.filters[j].id==*id)).ok_or("Missing actual stat row")?;
+                if !self.filters[self.tooltip[i].index.unwrap()].enabled {self.toggle_tooltip(i,false);}
+            }
+            let current=self.current_query()?;
+            let v=&current["query"];
+            if v["status"]["option"]!="securable" || self.market.is_some()||!self.offers.is_empty(){return Err(current.to_string())}
+            if socket {
+                let n=if scene.ends_with('2'){2}else{4};
+                if v["name"]!="Greentusk" || v["type"]!="Sanctuary Sword" || v["filters"]["equipment_filters"]["filters"]["rune_sockets"]!=json!({"min":n,"max":n}){return Err(current.to_string())}
+            } else {
+                let stats=v["stats"].as_array().ok_or("No stats")?;
+                if stats.len()!=1 || stats[0]["type"]!="and" || !stats[0]["filters"].as_array().is_some_and(|a| a.len()==ids.len() && ids.iter().all(|id|a.iter().any(|f|f["id"]==*id && f["value"]["min"]==if *id=="explicit.stat_4067062424"{15}else{10}))){return Err(current.to_string())}
+            }
+            println!("Selected actual item rows in Win32, no market request. URL {}",self.current_trade_link()?);
+            return Ok(())
+        }
+        let flat=scene=="price-flat-25";
+        let unique=scene=="price-greentusk";
+        let id=if flat {"sum.elemental_attacks"}else if unique{"explicit.stat_210067635"}else{animori_market::TOTAL};
+        let row=self.tooltip.iter().position(|r|r.index.is_some_and(|i|self.filters[i].id==id)).ok_or("Missing click target")?;
+        let auto=self.filters.iter().filter(|f|f.enabled).count();
+        println!("Alt+E path, supplied text, {auto} presets. One click row {row}: {}",self.tooltip[row].text);
+        self.toggle_tooltip(row,false);
+        let q=self.current_query()?;
+        let qq=&q["query"];
+        if qq["status"]["option"]!="securable" {return Err(q.to_string());}
+        if unique {
+            if qq["name"]!="Greentusk"||qq["type"]!="Sanctuary Sword"||qq["stats"][0]["filters"][0]["id"]!=id{return Err(q.to_string());}
+        } else{
+            if qq.get("type").is_some()||qq.get("name").is_some() || qq["filters"]["type_filters"]["filters"]["category"]["option"]!="accessory.ring" || qq["filters"]["type_filters"]["filters"]["rarity"]["option"]!="rare" || self.local_filters()?.len()!=1{return Err(q.to_string());}
+            if flat{
+                if qq["stats"][0]["type"]!="weight" || qq["stats"][0]["value"]["min"]!=25{return Err(q.to_string());}
+            } else if qq["stats"]!=json!([{"type":"and","filters":[{"id":animori_market::TOTAL,"value":{"min":120}}]}]){return Err(q.to_string());}
+        }
+        if scene=="price-total-bounds"{
+            self.toggle_tooltip(row,true);
+            show(self.c.range_min,"121");show(self.c.range_max,"120");
+            if self.current_trade_link().is_ok(){return Err("Reversed bounds accepted".into())}
+            show(self.c.range_min,"120");
+            self.save_range_fields();self.close_range();
+            let b=self.current_query()?;
+            if b["query"]["stats"][0]["filters"][0]["value"]!=json!({"min":120,"max":120}){return Err(b.to_string());}
+        }
+        let link=self.current_trade_link()?;
+        println!("No market data or game input in proof. URL {link}");
+        if self.market.is_some()||self.fixture_attempts!=0||!self.offers.is_empty(){return Err("Unexpected fixture offers".into());}
+        Ok(())
+    }
     unsafe fn review_case(&mut self, scene: &str) -> Result<(),String>{
         if !self.fixture || shortcut(1,b'E' as isize)!=PRICE || shortcut(1,b'F' as isize)!=SCAN {
             return Err("Wrong input path for fixture".into());
@@ -695,6 +969,25 @@ impl App {
             "price-live-global" => ("Item Class: Gloves\nRarity: Rare\nStorm Hold\nIron Gauntlets\n--------\n15% increased Attack Speed\n+34 to maximum Life",&["explicit.stat_681332047"],Some(("10","18"))),
             "price-live-affinity" | "price-live-full" | "price-live-vitae" =>
                 ("Item Class: Jewels\nRarity: Unique\nPale Sovereign's Demand\nDiamond\n--------\nLimited to: 1\n--------\nItem Level: 82\n--------\nGrants Lesser Impact Affinity\nGrants Moderate Resilience Affinity\nGrants Greater Vitae Affinity",if scene=="price-live-vitae"{&["explicit.stat_2541588780|7"]}else{&["explicit.stat_1867001943|5","explicit.stat_3850797892|28","explicit.stat_2541588780|7"]},None),
+            "price-unique-nazir" | "price-unique-nazir-forged" => (
+                if scene=="price-unique-nazir" {
+                    "Item Class: Quarterstaves\nRarity: Unique\nNazir's Judgement\nSteelpoint Quarterstaff\n--------\nDazes on Hit"
+                }else{
+                    "Item Class: Quarterstaves\nRarity: Unique\nNazir's Judgement\nRuneforged Steelpoint Quarterstaff\n--------\nDazes on Hit"
+                }, &["explicit.stat_2933846633"], None),
+            "price-unique-faith" => (
+                "Item Class: Two Hand Maces\nRarity: Unique\nThe Hammer of Faith\nGiant Maul\n--------\nEvery 10 seconds, gain a random non-damaging Shrine buff for 20 seconds",
+                &["explicit.stat_2879778895"], None),
+            "price-unique-lich" | "price-unique-lich-range" => (
+                "Item Class: Staves\nRarity: Unique\nThe Unborn Lich\nRavenous Staff\n--------\n{ Desecrated Modifier }\n+78 to Spirit\n12% increased Spirit Reservation Efficiency of Skills",
+                if scene=="price-unique-lich"{&["desecrated.stat_3981240776","desecrated.stat_53386210"]}else{&["desecrated.stat_3981240776"]},
+                (scene=="price-unique-lich-range").then_some(("70","90"))),
+            "price-unique-knight-legacy" => (
+                "Item Class: Boots\nRarity: Unique\nThe Knight-errant\nMail Sabatons\n--------\n{ Unique Modifier }\nIron Reflexes",
+                &["explicit.stat_326965591"], None),
+            "price-unique-knight" => (
+                "Item Class: Boots\nRarity: Unique\nThe Knight-errant\nMail Sabatons\n--------\nGain 1 Valour for every metre travelled\nAlternating every 5 seconds:\n100% increased Armour\n100% increased Evasion Rating",
+                &["explicit.stat_3633615598","explicit.stat_3686924792"], None),
             _=>return Err("Unknown review case".into())
         };
         let (item,full)=copied_item(Some(raw.to_owned()))?;
@@ -718,6 +1011,14 @@ impl App {
         let link=self.current_trade_link()?;
         let q=self.current_query()?;
         let picked=q["query"]["stats"][0]["filters"].as_array().ok_or("No predicates")?;
+        if scene=="price-unique-lich-range"
+            && (picked.len()!=1 || picked[0]["value"]["min"].as_f64()!=Some(70.) || picked[0]["value"]["max"].as_f64()!=Some(90.)) {
+            return Err(format!("Lost Spirit bounds: {q}"));
+        }
+        if matches!(scene,"price-unique-knight-legacy"|"price-unique-faith"|"price-unique-nazir"|"price-unique-nazir-forged")
+            && picked.iter().any(|f|!f["value"]["min"].is_null()||!f["value"]["max"].is_null()){
+            return Err(format!("Invented roll for a fixed caption: {q}"));
+        }
         if picked.len()!=want.len()||want.iter().any(|id|!picked.iter().any(|f|f["id"]==*id && f["value"].get("option").is_none())) {return Err(format!("Lost or added stat: {q}"))}
         self.command(SHOW_DETAILS,0);
         if window_text(self.c.details).replace("\r\n","\n")!=raw {return Err("Item text preview incomplete".into())}
@@ -748,7 +1049,12 @@ impl App {
         show(self.c.offer_status,"Criteria changed");
         self.status(if self.settings.anonymous_listings || self.fixture {
             "Criteria changed. Press Enter to search."
-        } else { "Open on PoE Trade for current listings." });
+        } else { "Choose Trade in Animori to open GGG." });
+    }
+    unsafe fn show_rumours(&self, chart:Option<crate::voyage::Chart>) {
+        if let Err(e)=rumours::open(self.store.data_dir(),self.settings.league(),chart) {
+            self.status(&e);
+        }
     }
     unsafe fn tray_action(&mut self, action: u32) {
         match action {
@@ -767,7 +1073,8 @@ impl App {
                     crate::window_surface::reveal(self.root, false, None, !self.fixture);
                 }
             }
-            tray::LAST_PRICE if !self.raw_item.is_empty() => {
+            tray::RUMOURS => self.show_rumours(None),
+            tray::LAST_PRICE if self.fixture && !self.raw_item.is_empty() => {
                 self.return_to = null_mut();
                 self.rebuild_price(true);
                 if !self.trap_close_without_tray && !self.fixture { self.present_price_surface(true); }
@@ -792,6 +1099,10 @@ impl App {
             let rarity = if item["Magic"] == true { "magic" }
                 else if item["Rare"] == true { "rare" } else { "normal" };
             q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"] = json!(rarity);
+        }
+        if self.rare_gear()
+            && fs.iter().any(|s|s["Id"].as_str().is_some_and(|id| matches!(id,animori_market::TOTAL | "sum.elemental_attacks") || animori_market::attack_component(id))) {
+            q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"]=json!("rare");
         }
         if let Some(rarity) = self.rarity_choice {
             q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"] = json!(rarity);
@@ -822,20 +1133,7 @@ impl App {
             Ok(_) if self.fixture => self.status(if identity_only {
                 "Exact-pair preview · browser not opened."
             } else { "Filtered preview · browser not opened." }),
-            Ok(url) if !url.starts_with("https://pathofexile2.com/trade/search/poe2/") =>
-                self.status("Unexpected Trade address. Browser not opened."),
-            Ok(url) => {
-                let result = ShellExecuteW(
-                    self.root, w("open").as_ptr(), w(&url).as_ptr(), null(), null(), SW_SHOWNORMAL,
-                );
-                if std::env::args().nth(1).as_deref()==Some("--review-item") {
-                    println!("{} explicit browser click successful={} url={}",chrono::Utc::now().to_rfc3339(),result as isize>32,url);
-                }
-                if result as isize <= 32 { self.status("Couldn't open the browser."); }
-                else if identity_only {
-                    self.status("Opened name + base · filters kept here.");
-                } else { self.status("Live listings in browser. Filters kept here."); }
-            }
+            Ok(_) => self.status("Manual price checking is disabled."),
             Err(e) => self.status(&e),
         }
     }
@@ -920,6 +1218,12 @@ impl App {
     }
 
     unsafe fn command(&mut self, id: i32, notice: usize) {
+        if id==BACK_TO_LIST && self.win_card.is_some() {
+            self.win_card=None;
+            self.dismiss_labels_now();
+            self.home();
+            return;
+        }
         if self.public_action.is_some() && matches!(self.mode,Mode::Settings)
             && !matches!(id, UPDATE_PUBLIC | ROLLBACK_PUBLIC) && (notice == 0 || notice==EN_CHANGE as usize || notice==CBN_SELCHANGE as usize) {
             self.reset_public_buttons();
@@ -955,6 +1259,7 @@ impl App {
             return;
         }
         if notice > 1 && !matches!(self.mode, Mode::Tools)
+            && !(matches!(self.mode,Mode::Home) && id==HOME_ROWS && notice==LBN_DBLCLK as usize)
             && !(matches!(self.mode, Mode::Price) && id == price_ui::OFFER_ID && notice == 2)
         {
             return;
@@ -976,9 +1281,20 @@ impl App {
             _ => (),
         }
         match self.mode {
+            Mode::Uniques => self.unique_action(id, notice),
             Mode::Tools => self.tools_action(id, notice),
             Mode::Home => match id {
+                uniques::OPEN => self.open_uniques(),
                 BSETTINGS => self.build_settings(),
+                BOOKMARK if notice==0 =>self.bookmark_action(),
+                HOME_ROWS if self.sheet.chart.is_some() && notice==LBN_SELCHANGE as usize=>self.rumour_action(false),
+                HOME_ROWS if self.sheet.chart.is_some() && notice==LBN_DBLCLK as usize=>self.rumour_action(true),
+                HOME_ROWS if self.sheet.title=="RUNESHAPES" && notice==LBN_SELCHANGE as usize=>self.recipe_menu(false),
+                6989 if self.sheet.title=="RUNESHAPES"=>self.recipe_menu(true),
+                BREFRESH if self.sheet.tablet_page=>{},
+                BREFRESH if self.sheet.title=="RUNESHAPES"=>self.remnant_action(false),
+                6988 if self.sheet.title=="RUNESHAPES"=>self.remnant_action(true),
+                BREFRESH if self.sheet.chart.is_some()=>self.rumour_action(true),
                 BTN_MODE => self.farm(),
                 BREFRESH => self.refresh_prices(),
                 BQUIT => PostQuitMessage(0),
@@ -1016,14 +1332,16 @@ impl App {
                 }
                 BSAVE => {
                     let mut s = self.settings.clone();
-                    let price = window_text(self.c.b);
                     let scan = window_text(self.c.d);
-                    let (Some(a), Some(b)) = (parse_key(&price), parse_key(&scan)) else {
-                        self.status("Use Alt, Ctrl or Shift with a letter, digit or function key.");
+                    let Some(b) = parse_key(&scan) else {
+                        self.status("Use a modifier with a letter, digit or function key.");
                         return;
                     };
-                    if tools::bound(a).is_some() || tools::bound(b).is_some() || a == b || a == (3 << 16 | b'P' as isize) || b == (3 << 16 | b'P' as isize) {
-                        self.status("That shortcut is already in use.");
+                    let rumour=window_text(self.c.b);
+                    let Some(a)=parse_key(&rumour) else{self.status("Choose a valid Rumours shortcut.");return};
+                    if tools::bound(a).is_some() || a==b || matches!(a, E_KEY|V_KEY|0x30050|0x10073)
+                        || tools::bound(b).is_some() || matches!(b, E_KEY | V_KEY | 0x30050) {
+                        self.status("Shortcut in use or retired. Choose another.");
                         return;
                     }
                     let league = window_text(self.c.a).trim().to_string();
@@ -1038,7 +1356,9 @@ impl App {
                         return;
                     }
                     s.price_unit = unit;
-                    s.item_check_key = price;
+
+                    if !self.fixture && !probe_rumour(self.root,a) {self.status(BUSY_KEY);return}
+                    s.rumour_key=rumour;
                     s.toggle_key = scan;
                     if !self.c.c.is_null() {
                         s.anonymous_listings =
@@ -1052,8 +1372,7 @@ impl App {
                     s.overlay_floor_unit = window_text(self.c.floor_unit);
                     s.trade_in_person =
                         SendMessageW(self.c.person, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-                    s.hideout_shortcut =
-                        SendMessageW(self.c.hideout, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                    // Retain the stored legacy preference. This build sends no game input.
                     if self.settings_valid && self.store.write_settings(&s).is_ok() {
                         if self.settings.trade_in_person != s.trade_in_person || self.settings.league() != s.league() {
                             self.listing_preference = None;
@@ -1070,9 +1389,8 @@ impl App {
                             self.pricing.cancel_demand();
                             crate::overlay::hide();
                         }
-                        KEY_HIDEOUT.store(s.hideout_shortcut, Ordering::Relaxed);
                         self.settings = s;
-                        KEY_PRICE.store(a, Ordering::Release);
+                        KEY_RUMOUR.store(a,Ordering::Release);
                         KEY_SCAN.store(b, Ordering::Release);
                         self.status("Settings saved.");
                     } else {
@@ -1138,6 +1456,7 @@ impl App {
                 PRESET_EXACT | PRESET_LOWER | PRESET_CLEAR => self.preset(id),
                 UI_MODE => self.home(),
                 price_view::RARITY | price_view::BASE_SELECT | price_view::BASE_RARITY => self.pick_rarity(),
+                BOPEN | BCHECK if !self.fixture => self.status("Manual price checking is disabled."),
                 BOPEN => self.open_trade_link(self.current_trade_link(), false),
                 price_view::NAME_BASE_TRADE => self.open_trade_link(self.unique_browser_link(), true),
                 BCHECK => {
@@ -1183,8 +1502,8 @@ impl App {
             self.offer_opt_in_pending = false;
             if self.settings_valid && self.store.write_settings(&s).is_ok() {
                 self.settings = s;
-                show(check, "Search listings");
-                self.status("Search listings opens your browser.");
+                show(check, "Browser");
+                self.status("Browser opens the same search externally.");
                 self.log(Event::PriceCheck { phase: "browser_search_enabled", count: 0 });
             } else {
                 show(check, "Enable browser search");
@@ -1221,10 +1540,10 @@ impl App {
             return true;
         }
         if !self.settings.anonymous_listings || self.offer_opt_in_pending {
-            self.status("Use Open on PoE Trade for current listings.");
+            self.status("Choose Trade in Animori to open GGG.");
             return true;
         }
-        self.command(BCHECK, 0);
+        self.command(if self.fixture { BCHECK } else { BOPEN }, 0);
         true
     }
 
@@ -1238,7 +1557,7 @@ impl App {
             return;
         }
         if !self.fixture {
-            self.status("Native listings unavailable. Open on PoE Trade uses your current filters.");
+            self.status("Trade in Animori opens the official site.");
             return;
         }
         let q = match self.current_query() {
@@ -1529,7 +1848,14 @@ impl App {
             diagnostics::Event,
             price_flow::{Decision, Request},
         };
-        if self.fixture || std::env::args().nth(1).as_deref()==Some("--review-item") {
+        // Saved-item demonstrations stay offline unless the operator explicitly
+        // requests a league/category baseline. No item text goes to the service.
+        let entry = std::env::args().nth(1);
+        let manual_pair = entry.as_deref()==Some("--review-item")
+            && std::env::args().nth(3).as_deref()==Some("--base-estimate")
+            && feeds.len()==1 && self.current_unique_feed()==Some(feeds[0]);
+        if self.fixture || (entry.as_deref()==Some("--review-item") && !manual_pair)
+            || matches!(entry.as_deref(),Some("--prove-visible"|"--window-selftest")) {
             if manual {
                 self.price_status("Network is disabled in the sample view.");
             }
@@ -1687,7 +2013,7 @@ impl App {
                 if scene.league == job.req.league {
                     self.remember_scan_read(&scene.read, scene.at);
                     let (labels, header) = self.scan_display(&scene.read);
-                    let count = labels.len();
+                    let count = Self::quote_count(&scene.read, &labels);
                     let updated = crate::scan_events::current(scene.game, scene.ticket)
                         && scene.since.elapsed() < Duration::from_secs(24)
                         && GetForegroundWindow() == scene.game
@@ -1699,11 +2025,25 @@ impl App {
                 }
                 self.latest_scan = Some(scene);
             }
-            if matches!(self.mode, Mode::Price) { self.update_price_reference(); }
-            self.price_status(&report);
+            if matches!(self.mode, Mode::Price) {
+                self.update_price_reference();
+                InvalidateRect(self.root,null(),0);
+            }
+            self.refresh_wealth_preview();
+            if matches!(self.mode,Mode::Uniques) && job.req.feeds.iter().any(|f|crate::prices::UNIQUE_FEEDS.contains(f)){
+                self.bands_updated(&report);
+            }else{self.price_status(&report);}
         }
         if let Some(need) = queued.filter(|q| q.league == self.settings.league()) {
             self.request_prices(&need.feeds, need.manual);
+        }
+        // Recheck the open pair only when an unrelated job finished successfully.
+        if same && fault.is_none() && backoff.is_none() && matches!(self.mode,Mode::Price)
+            && !self.pricing.is_loading() && IsWindowVisible(self.root)!=0
+            && let Some(feed)=self.current_unique_feed()
+            && !job.req.feeds.contains(&feed)
+        {
+            self.request_prices(&[feed],false);
         }
         // A gem was opened while another category was already loading. Finish
         // the existing work first, then check the still-open item view once.
@@ -1724,6 +2064,9 @@ impl App {
     }
     unsafe fn dismiss_labels_now(&mut self) {
         KillTimer(self.root, SCAN_WATCH);
+        if let Some((game, ticket, _)) = self.scan_notice.take() {
+            crate::scan_events::retire(game, ticket);
+        }
         if let Some(s) = &self.latest_scan {
             crate::scan_events::retire(s.game,s.ticket);
         }
@@ -1738,21 +2081,68 @@ impl App {
             GetForegroundWindow() == s.game && crate::scan_events::current(s.game, s.ticket)
                 && s.started.elapsed() < Duration::from_secs(6)
                 && crate::overlay::matches_window_frame(s.game, s.bounds)
+        } else if let Some((game, ticket, frame)) = self.scan_notice {
+            crate::scan_events::current(game, ticket) && crate::overlay::is_live(game, frame)
         } else {
             self.latest_scan.as_ref().is_some_and(|s| crate::scan_events::current(s.game, s.ticket)
                 && crate::overlay::is_live(s.game,s.frame))
         };
         if !alive { self.dismiss_labels_now(); }
     }
+    unsafe fn recipe_click(&mut self,ticket:usize,button:HWND){
+        let Some(scene)=self.latest_scan.as_ref() else{return};
+        let Some(action)=crate::overlay::recipes::action(ticket,button) else{return};
+        if scene.ticket!=ticket || scene.league!=self.settings.league() || self.chain.league!=scene.league
+            || !matches!(scene.read,crate::scan::Read::Recipes(..))
+            || !crate::scan_events::current(scene.game,ticket)
+            || !crate::overlay::is_live(scene.game,scene.frame) {return}
+        if self.chain.act(scene.at,action).is_err(){return}
+        let (labels,header)=self.scan_display(&scene.read);
+        if !crate::overlay::refresh(scene.game,scene.frame,labels,header){self.dismiss_labels_now()}
+    }
     unsafe fn scan_input_dismissal(&mut self, ticket: usize) {
         if self.scan.as_ref().is_some_and(|s| s.ticket == ticket)
             || self.latest_scan.as_ref().is_some_and(|s| s.ticket == ticket)
+            || self.scan_notice.is_some_and(|(_, t, _)| t == ticket)
         {
             self.dismiss_labels_now();
             self.log(crate::diagnostics::Event::Scan { phase:"overlay_dismissed_by_input", count: 0 });
         }
     }
-    unsafe fn manual_scan(&mut self) {
+    unsafe fn scan_failure(&mut self, game: HWND, ticket: usize, frame: Option<crate::overlay::Frame>,
+                           phase: &'static str, caption: &'static str) {
+        // The capture was already taken. Never retry, inspect another window,
+        // or feed this notice into the market / history pipeline.
+        self.latest_scan = None;
+        self.remember_scan(&Err(caption.into()));
+        let mut shown = false;
+        if let Some(frame) = frame
+            && crate::scan_events::current(game, ticket)
+            && !self.scan_mouse.is_null()
+            && SetTimer(self.root, SCAN_WATCH, 150, None) != 0
+        {
+            let notice = crate::overlay::Header {recipes:vec![],prize:None,
+                at: (frame.width / 20, (frame.height / 7).max(54)),
+                pane: None, caption: caption.to_owned(),
+            };
+            if crate::overlay::present_scene(game, frame, Vec::new(), Some(notice), true).is_ok() {
+                self.scan_notice = Some((game, ticket, frame));
+                shown = true;
+            }
+        }
+        if !shown {
+            crate::scan_events::retire(game, ticket);
+            self.release_scan_mouse();
+            KillTimer(self.root, SCAN_WATCH);
+        }
+        self.log(crate::diagnostics::Event::ScanShown { phase, quotes: 0, presented: shown });
+    }
+    unsafe fn manual_scan(&mut self) {self.capture_once(false,)}
+    unsafe fn manual_rumours(&mut self) {
+        if !rumours::resume_pending() {self.capture_once(true,)}
+    }
+    unsafe fn capture_once(&mut self, rumour_only:bool,
+    ) {
         use crate::diagnostics::Event;
         self.log(Event::Scan {
             phase: "hotkey_received",
@@ -1774,6 +2164,7 @@ impl App {
             return;
         }
         self.return_to = game;
+        if self.win_card.take().is_some() { self.sheet=Default::default(); if matches!(self.mode,Mode::Home) { self.home(); } }
         self.dismiss_labels_now();
         self.latest_scan = None;
         let ticket = crate::scan_events::begin(game);
@@ -1787,37 +2178,67 @@ impl App {
                 });
                 let root = self.root as isize;
                 let (tx, rx) = mpsc::channel();
-                self.scan = Some(ScanJob { ticket, game, started, bounds, rx });
+                self.scan = Some(ScanJob { league: self.settings.league().into(), rumour_only, ticket, game, started, bounds, rx });
                 if SetTimer(self.root, SCAN_WATCH, 150, None) == 0 {
                     crate::scan_events::retire(game, ticket);
                     self.release_scan_mouse();
                 }
-                std::thread::spawn(move || {
-                    let _ = tx.send((bounds, crate::scan::read(frame)));
-                    unsafe {
-                        PostMessageW(root as HWND, FRAME_RESULT, 0, 0);
-                    }
-                });
+                if self.reader.is_none() {
+                    self.reader = crate::scan::Reader::start().ok();
+                }
+                let sent = self.reader.as_ref().is_some_and(|reader|
+                    reader.submit(frame, move |result| {
+                        if tx.send((bounds, result)).is_ok() {
+                            unsafe { PostMessageW(root as HWND, FRAME_RESULT, 0, 0); }
+                        }
+                    }));
+                if !sent {
+                    self.log(Event::Scan { phase: "reader_unavailable", count: 0 });
+                    self.receive_scan();
+                }
             }
-            Err(e) => {
-                crate::scan_events::retire(game, ticket);
-                self.release_scan_mouse();
-                self.log(Event::Scan {
-                    phase: "capture_failed",
-                    count: 0,
-                });
-                self.remember_scan(&Err(e));
+            Err(_) => {
+                self.log(Event::Scan { phase: "capture_failed", count: 0 });
+                if rumour_only {
+                    crate::scan_events::retire(game, ticket);
+                    self.release_scan_mouse();
+                    self.show_rumours(None);
+                } else {
+                    self.scan_failure(game, ticket, crate::overlay::Frame::window(game),
+                        "capture_failed", "Alt+F: No image. Focus the game and try again.");
+                }
             }
         }
     }
     unsafe fn receive_scan(&mut self) {
         use crate::{diagnostics::Event, price_flow};
-        let Some((frame, result)) = self.scan.as_ref().and_then(|j| j.rx.try_recv().ok()) else {
-            return;
+        let Some(active) = self.scan.as_ref() else { return };
+        let (frame, result) = match active.rx.try_recv() {
+            Ok(value) => value,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) =>
+                (active.bounds, Err("Scan reader unavailable".into())),
         };
         let Some(job) = self.scan.take() else {
             return;
         };
+        // Reject a stale result before it can change the notebook, ledger,
+        // selected stash or price queue. A cursor move alone keeps the ticket.
+        if !job.accepts(frame, self.settings.league(), crate::scan_events::current(job.game, job.ticket)) {
+            crate::scan_events::retire(job.game,job.ticket);
+            self.release_scan_mouse();
+            KillTimer(self.root, SCAN_WATCH);
+            self.log(Event::Scan { phase: "stale_scan_ignored", count: 0 });
+            return;
+        }
+        if job.rumour_only {
+            crate::scan_events::retire(job.game,job.ticket);
+            self.release_scan_mouse();
+            KillTimer(self.root,SCAN_WATCH);
+            let chart=match result { Ok(crate::scan::Read::Chart(c))=>Some(c), _=>None };
+            self.show_rumours(chart);
+            return
+        }
         let read = match result {
             Ok(read) => read,
             Err(e) => {
@@ -1825,33 +2246,39 @@ impl App {
                     phase: "not_recognized",
                     count: 0,
                 });
-                self.remember_scan(&Err(e));
-                crate::scan_events::retire(job.game, job.ticket);
-                self.release_scan_mouse();
-                KillTimer(self.root, SCAN_WATCH);
-                self.log(Event::ScanShown { phase: "unknown_panel", quotes: 0, presented: false });
+                let (phase, caption) = crate::scan::failure_notice(&e);
+                self.scan_failure(job.game, job.ticket, Some(frame), phase, caption);
                 return;
             }
         };
+        if let crate::scan::Read::Stash(tab)=&read{self.keep_scan(tab);}
         let count = price_flow::read_count(&read);
         self.log(Event::Scan {
             phase: price_flow::read_kind(&read),
             count,
         });
         let feeds = price_flow::demand(&read);
-        if count > 0 {
+        if count > 0 && !feeds.is_empty() {
             self.request_prices(&feeds, false);
         }
         let at = chrono::Utc::now()
             - chrono::Duration::from_std(job.started.elapsed()).unwrap_or_default();
+        if crate::unique_log::Journal::save_scan(self.store.data_dir(),self.settings.league(),at,&read).is_err() {
+            self.log(Event::Scan{phase:"unique_journal_write_failed", count:0});
+            self.unique_view.missed=true;
+        }
         self.remember_scan_read(&read, at);
         let (labels, header) = self.scan_display(&read);
-        let priced = labels.len();
+        let priced = Self::quote_count(&read, &labels);
         let mut shown = crate::scan_events::current(job.game, job.ticket)
             && !self.scan_mouse.is_null()
             && job.started.elapsed() < Duration::from_secs(6)
             && !matches!(&read, crate::scan::Read::Ritual(r) if r.placement.is_none())
             && crate::overlay::present_scene(job.game, frame, labels, Some(header), true).is_ok();
+        if shown && matches!(&read,crate::scan::Read::Recipes(..))
+            && !crate::overlay::recipes::bind(self.root,job.ticket){
+            crate::overlay::hide();shown=false;
+        }
         if !shown {
             crate::scan_events::retire(job.game, job.ticket);
             self.release_scan_mouse();
@@ -1878,8 +2305,61 @@ impl App {
         });
     }
 
+    // Ledger and the brief overlay share the same verified unit rows,
+    // league and exchange rate. Unknown stacks remain in their own rows.
+    fn stash_summary(&self, tab:&crate::stash::Stash, now:chrono::DateTime<chrono::Utc>)->String {
+        let (rows, missing)=crate::counts::rows(tab);
+        let unread=missing.len();
+        if rows.is_empty(){return format!("No verified quantities · {unread} unread · no subtotal")}
+        let units=rows.iter().map(|r| u64::from(r.qty)).sum::<u64>();
+        if tab.tab=="Tablets (visible page)" {
+            let noun=if units==1{"tablet"}else{"tablets"};
+            return format!("{units} {noun} · {unread} unread · Rolls unknown · No quote · No subtotal")
+        }
+        let Ok(v)=crate::toolkit::Snapshot::calculate(
+            self.settings.league(),&rows,&[tab.tab.clone()].into(),&self.book,now
+        ) else{return format!("{units} units · No quote · {unread} unread")};
+        let amount=if v.excluded==v.rows.len(){
+            if self.pricing.is_loading(){"Loading prices"}else{"No quote"}.to_owned()
+        }else if let Some((div,ex))=v.exchange {
+            format!("~{:.2} div / {:.1} ex",v.total/div,v.total*ex)
+        }else{format!("~{:.2} c",v.total)};
+        let status=if v.excluded==v.rows.len(){"No subtotal"}else if unread>0||v.excluded>0{"Partial"}else{"Total"};
+        format!("{status} · {units} units · {amount} · {unread} unread · {} unpriced",v.excluded)
+    }
+    fn priced_labels(labels: &[crate::overlay::Label]) -> usize {
+        labels.iter().filter(|l| l.caption.as_bytes().first().is_some_and(|b|
+            b.is_ascii_digit() || matches!(b, b'~' | b'<'))).count()
+    }
+    // Keep the initial and delayed Ritual diagnostics consistent with the
+    // header. "?", "No quote" and loading labels carry no price.
+    fn quote_count(read: &crate::scan::Read, labels: &[crate::overlay::Label]) -> usize {
+        match read {
+            crate::scan::Read::Ritual(_) => Self::priced_labels(labels),
+            _ => labels.len(),
+        }
+    }
     fn scan_display(&self, read: &crate::scan::Read) -> (Vec<crate::overlay::Label>, crate::overlay::Header) {
         use crate::scan::Read;
+        if let Read::Recipes(lines,marks)=read {
+            let league=self.settings.league();
+            let recipes=crate::runeshape::advice(lines,marks,&self.book,league,&self.settings.price_unit,self.pricing.is_loading(),&self.chain);
+            let labels=recipes.iter().filter(|m|m.priced).map(|m|crate::overlay::Label{box_:m.rune,caption:m.caption.clone(),outside:false}).collect();
+            let caption=if self.pricing.is_loading(){"Runeshapes / Loading prices"}else{"Runeshapes / Visible choices"};
+            return (labels,crate::overlay::Header{recipes,prize:None,at:(0,0),pane:None,caption:caption.into()});
+        }
+        if let Read::Ritual(b)=read && let Some(prize)=&b.prize {
+            return (vec![],crate::overlay::Header {recipes:vec![],prize:Some(prize.clone()),at:(0,0),pane:None,
+                caption:format!("MAX WIN / {}",prize.name)});
+        }
+        if let Read::Chart(c)=read{
+            let (entry,detail)=c.items.notes(&self.book,self.settings.league(),&self.settings.price_unit,
+                chrono::Utc::now(),self.pricing.is_loading());
+            let history=if c.scope.is_some(){""}else{" · Save point in Loot Ledger"};
+            let caption=format!("Islands · {entry} · {detail}{history}");
+            return (c.overlay_rows().map(|(box_,caption,_)|crate::overlay::Label{box_,caption,outside:true}).collect(),
+                crate::overlay::Header {recipes:vec![],prize:None,at:c.anchor,pane:None,caption})
+        }
         let (mut labels, below_floor) = self.evaluated_labels(read);
         let at = if let Read::Ritual(ritual) = read {
             ritual.placement.map(|r| (r.x, r.y)).unwrap_or((0, 0))
@@ -1887,19 +2367,22 @@ impl App {
             labels.iter().min_by_key(|l| (l.box_.y, l.box_.x))
                 .map(|l| (l.box_.x, l.box_.y)).unwrap_or((18, 105))
         };
-        // Unknown values are not zero, and don't need a placeholder over every slot.
-        labels.retain(|label| label.caption.as_bytes().first().is_some_and(|b|
-            b.is_ascii_digit() || matches!(b, b'~' | b'<')));
+        // The ledger and the Ritual overlay both expose missing quotes.
+        // Count only price captions in the subtotal/header. An unidentified
+        // icon is different from a named item with no current market row.
+        let shown = Self::priced_labels(&labels);
+        // Keep explicit No quote / Qty ? markers. They have already been
+        // excluded from the subtotal by counts::rows and the snapshot.
         let (title, basis) = match read {
             Read::Ritual(_) => ("Ritual".to_owned(), "each; ~ base"),
             Read::Stash(stash) => (format!("{} stash", stash.tab), "each"),
-            Read::Text(_) => ("Expedition".to_owned(), if labels.iter().any(|l| l.caption.ends_with(" ea")) { "stack total unless marked ea" } else { "stack total" }),
+            Read::Chart(_)=>unreachable!(),
+            Read::Text(_) | Read::Recipes(_,_) => ("Expedition".to_owned(), if labels.iter().any(|l| l.caption.ends_with(" ea")) { "stack total unless marked ea" } else { "stack total" }),
         };
         let recognized = crate::price_flow::read_count(read);
         let loading = self.pricing.is_loading();
         // A hidden quote, an unfinished feed and an item without a reliable
         // quote are different. Don't present all three as a failed scan.
-        let shown = labels.len();
         let known = shown + below_floor;
         let missing = recognized.saturating_sub(known);
         let suffix = if recognized == 0 && known == 0 {
@@ -1921,12 +2404,30 @@ impl App {
             Read::Ritual(r) if r.found.is_empty() && r.cells.is_empty() =>
                 "No estimates · icon data unavailable".to_owned(),
             Read::Ritual(r) if r.cells.iter().any(|c|c.name.is_none()) =>
-                format!("{} estimated · {} unidentified · {} unpriced", shown,r.cells.iter().filter(|c|c.name.is_none()).count(),missing),
-            Read::Ritual(_) if !crate::ritual::geometry::templates_present() =>
+            {
+                let partial = r.families.len();
+                let unknown = r.cells.iter().filter(|c| c.name.is_none()).count().saturating_sub(partial);
+                match (partial, unknown) {
+                    (0, n) => format!("{suffix} · {n} unidentified"),
+                    (n, 0) => format!("{suffix} · {n} icon only"),
+                    (n, m) => format!("{suffix} · {n} icon only · {m} unidentified"),
+                }
+            }
+            Read::Ritual(_) if !cfg!(feature="review-search")&&!crate::ritual::geometry::templates_present() =>
                 format!("{suffix} · text only"),
             _=>suffix,
         };
-        (labels, crate::overlay::Header { at, pane: match read { Read::Ritual(r) => r.placement, _ => None }, caption: format!("{title} · {suffix}") })
+        let mut suffix=suffix;
+        if let Read::Stash(s)=read {
+            suffix=self.stash_summary(s,chrono::Utc::now());
+        }
+        if let Read::Text(lines)=read && self.book.league==self.settings.league()
+            && let Some(i)=crate::prices::top_stack(lines,&self.book,chrono::Utc::now())
+            && let Some(label)=labels.iter_mut().find(|l|l.box_==lines[i].rect){
+            label.caption.push_str(" · Pick");
+            suffix.push_str(" · highest fresh stack");
+        }
+        (labels, crate::overlay::Header {recipes:vec![],prize:None, at, pane: match read { Read::Ritual(r) => r.placement, _ => None }, caption: format!("{title} · {suffix}") })
     }
 
     fn labels_for(&self, read: &crate::scan::Read) -> Vec<crate::overlay::Label> {
@@ -1956,7 +2457,11 @@ impl App {
         } else {
             &fallback
         };
-        let caption = |name: &str, qty: f64| match eligible.quote(name, now) {
+        let caption = |name: &str, qty: f64| match if matches!(read, Read::Text(_)|Read::Recipes(..)) {
+            crate::expedition_prices::quote(eligible,name,now)
+        } else if matches!(read, Read::Stash(_)) {
+            eligible.stash_quote(name, now)
+        } else { eligible.quote(name,now) } {
             Some(q) if visible(q.value * qty) => {
                 let v = self.book.format(q.value * qty, &self.settings.price_unit);
                 if q.fresh {
@@ -1966,16 +2471,24 @@ impl App {
                 }
             }
             Some(_) => None,
+            None if matches!(read,Read::Text(_)|Read::Recipes(..)|Read::Stash(_)) && !self.pricing.is_loading()=>Some("No quote".into()),
             None => Some(unknown.into()),
         };
         let labels = match read {
             Read::Stash(s) => s
                 .cells
-                .iter()
-                .filter_map(|c| {
+                .iter().enumerate()
+                .filter_map(|(i,c)| {
+                    let n=s.counts.get(i).copied().flatten();
+                    if c.rect.w<=0 || c.rect.h<=0{return None}
+                    let label=match (c.name.as_deref(),n){
+                        (Some(name),Some(qty))=>caption(name,f64::from(qty))?,
+                        (Some(_),None)=>"Qty ?".into(),
+                        (None,_)=>"No quote".into(),
+                    };
                     Some(Label {
                         box_: c.rect,
-                        caption: caption(c.name.as_deref()?, 1.0)?,
+                        caption: label,
                         outside: false,
                     })
                 })
@@ -1993,15 +2506,25 @@ impl App {
                                     if !visible(q.value) { return None; }
                                     let value = self.book.format(q.value, &self.settings.price_unit);
                                     if q.fresh { format!("~{value}") } else { format!("~{value} {}m", q.age_minutes) }
+                                } else if eligible.ritual_quote(n,now).is_none() {
+                                    if self.pricing.is_loading() { "...".into() } else { "No quote".into() }
                                 } else { caption(n, 1.0)? }
                             },
+                            None if s.placement.is_some_and(|g| c.rect.h * 5 > g.h) => {
+                                if s.families.iter().any(|(area,_)| *area == c.rect) {
+                                    "Variant ?".into()
+                                } else {
+                                    "No quote".into()
+                                }
+                            }
                             None => "?".into(),
                         },
                         outside: false,
                     })
                 })
                 .collect(),
-            Read::Text(lines) => lines
+            Read::Chart(_)=>Vec::new(),
+            Read::Text(lines) | Read::Recipes(lines,_) => lines
                 .iter()
                 .filter_map(|l| {
                     let mut r =
@@ -2107,11 +2630,11 @@ impl App {
             source_at: Some(chrono::Utc::now()),
             ..Book::default()
         };
-        if b.exchange(&json!({
+        if crate::prices::apply_feed(&mut b,"Expedition",200,None,Some(&json!({
             "core":{"primary":"chaos","rates":{}},
             "items":[{"id":"a","name":"Adaptive Alloy"},{"id":"b","name":"Expedition Logbook"}],
             "lines":[{"id":"a","primaryValue":3.0},{"id":"b","primaryValue":22.0}]
-        }))
+        })),chrono::Utc::now())
         .is_err()
         {
             return false;
@@ -2133,7 +2656,7 @@ impl App {
         };
         let got = self.labels_for(&s.read);
         let (displayed, header) = self.scan_display(&s.read);
-        let ritual = Read::Ritual(crate::ritual::Ritual { found: vec!["Adaptive Alloy".into(), "Unknown".into()], cells: vec![
+        let ritual = Read::Ritual(crate::ritual::Ritual { prize:None, families: vec![], found: vec!["Adaptive Alloy".into(), "Unknown".into()], cells: vec![
             crate::ritual_model::Cell { name: Some("Adaptive Alloy".into()), rect, confidence: 0.0 },
             crate::ritual_model::Cell { name: Some("Unknown".into()), rect, confidence: 0.0 },
         ], placement: Some(rect), corroborated: true });
@@ -2143,14 +2666,14 @@ impl App {
         }
         let (cold_labels, cold_header) = self.scan_display(&ritual);
         self.pricing.complete(None, Instant::now());
-        if cold_labels.len() != ritual_display.len() || !cold_header.caption.contains(&format!("Loading prices ({}/2)",cold_labels.len()))
+        if cold_labels.len() != ritual_display.len() || !cold_header.caption.contains("Loading prices (1/2)") || cold_labels[1].caption!="..."
             || cold_header.caption.contains("estimated")
         {
             eprintln!("Partial Ritual cache looked like a completed estimate ({} vs {}, {:?})",cold_labels.len(),ritual_display.len(),cold_header.caption);
             return false;
         }
         if displayed.len() != 2 || !header.caption.contains("Expedition") || !header.caption.contains("stack total")
-            || ritual_display.len() != 1 || ritual_display[0].caption != "3.00 c"
+            || ritual_display.len() != 2 || ritual_display[0].caption != "3.00 c" || ritual_display[1].caption!="No quote"
             || !ritual_header.caption.contains("Ritual · 1/2 estimated · each")
             || ritual_header.at != (rect.x, rect.y) {
             eprintln!("Named scan summary or quote units failed");
@@ -2168,11 +2691,21 @@ impl App {
             return false;
         }
         if !ritual_header.caption.contains("1 unpriced") { return false; }
+        let stash = Read::Stash(crate::stash::Stash {
+            tab:"Orbs".into(),names:vec!["Adaptive Alloy".into()],
+            cells:vec![
+                crate::ritual_model::Cell{rect,name:None,confidence:0.},
+                crate::ritual_model::Cell{rect,name:Some("Adaptive Alloy".into()),confidence:1.}
+            ], counts:vec![Some(3),None],
+        });
+        let (badges,header)=self.scan_display(&stash);
+        if badges.len()!=2 || badges[0].caption!="No quote" || badges[1].caption!="Qty ?"
+            || !header.caption.contains("no subtotal") {return false}
         self.settings.overlay_floor = 8.0;
         self.settings.overlay_floor_unit = "chaos".into();
         let (low, low_header) = self.scan_display(&ritual);
         let (filtered, exp_header) = self.scan_display(&s.read);
-        if !low.is_empty() || !low_header.caption.contains("1 below floor · 1 unpriced")
+        if low.len()!=1 || low[0].caption!="No quote" || !low_header.caption.contains("1 below floor · 1 unpriced")
             || filtered.len() != 1 || !exp_header.caption.contains("1 below floor") {
             eprintln!("Threshold or missing price feedback mismatch: {} / {}", low_header.caption, exp_header.caption);
             return false;
@@ -2226,69 +2759,17 @@ impl App {
         true
     }
 
-    unsafe fn start_copy(&mut self, key: u32) {
+    // The user copies in the game. This event reads one Unicode snapshot.
+    // Never synthesize a copy command or subscribe to clipboard changes.
+    unsafe fn price_from_clipboard(&mut self, game: HWND) {
         use crate::diagnostics::Event;
-        self.log(Event::PriceCheck { phase: "hotkey_received", count: 0 });
-        if self.pending.is_some() {
-            return;
-        }
-        let h = game_window();
-        if h.is_null() {
+        if game.is_null() || game != game_window() || IsIconic(game) != 0 {
             self.log(Event::PriceCheck { phase: "game_not_foreground", count: 0 });
             return;
         }
-        self.pending = Some(Pending {
-            game: h,
-            key,
-            ticks: 0,
-            sequence: None,
-        });
-        SetTimer(self.root, TID, 25, None);
-    }
-    unsafe fn tick(&mut self) {
-        let Some(p) = self.pending.as_mut() else {
-            KillTimer(self.root, TID);
-            return;
-        };
-        p.ticks += 1;
-        if p.ticks >= 40 || GetForegroundWindow() != p.game {
-            let phase = if p.ticks >= 40 { "clipboard_timeout" } else { "focus_changed" };
-            self.log(crate::diagnostics::Event::PriceCheck { phase, count: 0 });
-            self.pending = None;
-            KillTimer(self.root, TID);
-            return;
-        }
-        if p.sequence.is_none()
-            && !down(VK_MENU)
-            && !down(VK_CONTROL)
-            && !down(VK_SHIFT)
-            && !down(p.key as u16)
-            && !down(b'C' as u16)
-        {
-            p.sequence = Some(GetClipboardSequenceNumber());
-            p.ticks = 0;
-            if !copy_key() {
-                self.log(crate::diagnostics::Event::PriceCheck { phase: "copy_failed", count: 0 });
-                self.pending = None;
-                KillTimer(self.root, TID);
-            }
-        }
-    }
-    unsafe fn on_clipboard(&mut self) {
-        let Some(p) = self.pending.as_ref() else {
-            return;
-        };
-        if p.sequence.is_none_or(|n| n == GetClipboardSequenceNumber())
-            || GetForegroundWindow() != p.game
-        {
-            return;
-        }
-        let game = p.game;
         self.return_to = game;
-        self.pending = None;
-        KillTimer(self.root, TID);
         let value = copied_item(clipboard(self.root));
-        if GetForegroundWindow() != game || IsIconic(game) != 0 {
+        if game_window() != game || IsIconic(game) != 0 {
             self.log(crate::diagnostics::Event::PriceCheck { phase: "presentation_source_changed", count: 0 });
             return;
         }
@@ -2470,29 +2951,28 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         match msg {
             PUBLIC_CHECK_DONE => app.finish_public_check(),
             WM_COMMAND => app.command((wp & 65535) as i32, wp >> 16),
-            PRICE => {
-                app.dismiss_labels_now();
-                app.start_copy(wp as u32);
+            PRICE => (), // Retired. Never read the clipboard for legacy messages.
+            OPEN_UNIQUES if lp!=0 && lp as HWND==game_window() => {
+                app.open_uniques();
+                crate::window_surface::reveal(app.root,false,None,!app.fixture);
             }
-            n if (tools::FIRE..tools::FIRE+12).contains(&n)=>{
-                if !app.fixture && lp!=0 && lp as HWND==game_window() {
-                  app.fire_search((n-tools::FIRE) as usize)
+            RUMOURS => app.manual_rumours(),
+            n if tools::is_search(n)=>{
+                let verified = !app.fixture && lp!=0 && lp as HWND==game_window();
+                // The isolated window test uses its own root as the recipient
+                // and can write only to the in-process test buffer.
+                let private = app.fixture && lp as HWND==h && crate::visible_probe::is_private();
+                if verified || private {
+                    app.fire_search((n-tools::FIRE) as usize, wp as isize);
                 }
             }
             SCAN => app.manual_scan(),
+            RECIPE_CLICK => app.recipe_click(wp,lp as HWND),
             HIDE_LABELS => app.scan_input_dismissal(wp),
             WM_TIMER if wp == SCAN_WATCH => app.watch_scan(),
-            HIDEOUT if !app.fixture && app.settings.hideout_shortcut => {
-                app.dismiss_labels_now();
-                let target = lp as HWND;
-                crate::hideout::send(|| {
-                    !target.is_null()
-                        && game_window() == target
-                        && crate::hideout::idle_modifiers(|k| down(k))
-                });
-            }
             price_view::MARKET_SCROLL if matches!(app.mode,Mode::Price)=>app.market_track_scroll(wp,lp as HWND),
             price_view::PRICE_ESCAPE if matches!(app.mode,Mode::Price)=>app.price_escape(),
+            price_view::PRICE_ESCAPE if matches!(app.mode,Mode::Home) && app.win_card.is_some() => app.command(BACK_TO_LIST,0),
             price_view::PRICE_ESCAPE=>{PostMessageW(h,WM_CLOSE,0,0);},
             crate::tooltip_ui::TOGGLE_TOOLTIP | price_view::EDIT_TOOLTIP
                 if matches!(app.mode,Mode::Price)&&lp==app.c.tooltip as LPARAM =>
@@ -2528,9 +3008,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             filter_panel::F_PICK_TIER => app.filter_pick(wp as HWND),
             filter_panel::F_PICK_SOURCE => app.filter_select_source(wp as HWND, lp != 0),
             filter_panel::F_SOURCE_RESULT => app.read_filter_scan(),
-            filter_panel::F_PACK_RESULT => app.read_official_filter(),
             filter_panel::F_SCROLL_TIER => app.filter_scrolled(wp as HWND),
-            WM_CLIPBOARDUPDATE => app.on_clipboard(),
             WM_TIMER if wp == PIN_WATCH => {
                 if !app.pinned_price || !matches!(app.mode,Mode::Price) {
                     KillTimer(h,PIN_WATCH);
@@ -2543,7 +3021,6 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                 }
             }
-            WM_TIMER if wp == TID => app.tick(),
             WM_TIMER if wp == STATUS_TIMER && matches!(app.mode, Mode::Farm) => app.farm_timer(),
             WM_ACTIVATE if matches!(app.mode, Mode::Price) && !app.fixture => {
                 if wp & 0xffff == WA_INACTIVE as usize {
@@ -2566,10 +3043,8 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 app.price_focused = false;
                 app.pinned_price=false;
                 KillTimer(h,PIN_WATCH);
-                app.pending = None;
                 if matches!(app.mode, Mode::Filters) { app.close_filter_sources(false); }
                 app.clear_offers();
-                KillTimer(h, TID);
                 KillTimer(h, STATUS_TIMER);
                 if !app.tray.available && !app.trap_close_without_tray {
                     // Never strand the app as a hidden process if Explorer has no tray.
@@ -2628,6 +3103,7 @@ unsafe fn selftest_window_surface(root: HWND) -> anyhow::Result<()> {
     ensure!(IsWindowVisible(root) != 0 && GetWindowLongW(root, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0,
         "Explicit tray callback failed to show normal Home");
     tools::native_clicks(root)?;
+    desk::bookmark_clicks(root)?;
     APP.with(|a| -> anyhow::Result<()> {
         let mut a=a.borrow_mut();
         let app=a.as_mut().context("Animated root")?;
@@ -2687,6 +3163,31 @@ unsafe fn selftest_window_surface(root: HWND) -> anyhow::Result<()> {
     result
 }
 
+pub fn review_hotkeys()->Result<(),String>{
+    if !crate::visible_probe::is_private(){return Err("An isolated review desktop is required".into())}
+    unsafe {
+        let module=GetModuleHandleW(null());
+        let keyboard=SetWindowsHookExW(WH_KEYBOARD_LL,Some(hook),module,0);
+        if keyboard.is_null(){return Err(format!("Hook registration: {}",std::io::Error::last_os_error()))}
+        let mapped=key_command(1,b'E' as isize)==0&&key_command(1,b'V' as isize)==OPEN_UNIQUES&&key_command(1,b'F' as isize)==SCAN&&key_command(1,b'R' as isize)==RUMOURS&&key_command(0,b'R' as isize)==0;
+        let released=UnhookWindowsHookEx(keyboard)!=0;
+        println!("Isolated Win32 desktop. Keyboard hook installed, Alt+E inactive, Alt+R/Alt+F default routing={mapped}, unhook={released}. No keyboard input or clipboard read.");
+        if !released||!mapped{return Err("Keyboard registration verification failed.".into())}
+        // Use a private, synthetic conflict on this non-input desktop.
+        let key=0x60079;
+        if RegisterHotKey(null_mut(),0x48b2,MOD_SHIFT|MOD_CONTROL,0x79)==0{return Err("Private reservation failed.".into())}
+        let busy=!probe_rumour(null_mut(),key);
+        UnregisterHotKey(null_mut(),0x48b2);
+        let free=probe_rumour(null_mut(),key);
+        if !busy || !free{return Err("Conflict check failed.".into())}
+        KEY_RUMOUR.store(key,Ordering::Release);
+        let ok=key_command(6,0x79)==RUMOURS&&key_command(1,b'R' as isize)==0&&key_command(1,b'E' as isize)==0;
+        KEY_RUMOUR.store(R_KEY,Ordering::Release);
+        if !ok{return Err("Remap failed.".into())}
+        println!("Private occupied key refused, released then remapped. {BUSY_KEY}");
+    }
+    Ok(())
+}
 pub fn verify_window_surface() -> Result<(), String> {
     run_inner(None, true, true, None, Some(1.25), "window-selftest", false)
 }
@@ -2699,7 +3200,7 @@ pub fn render_ink(scene: &str, scale: u32, path: &Path) -> Result<(), String> {
 fn render_scene(scene: &str, scale: u32, path: &Path, visible: bool) -> Result<(), String> {
     if ![
         "home",
-        "home-empty",
+        "unique-log","keys-busy","home-empty", "scan-ritual","scan-expedition","scan-islands","scan-islands-owned","scan-islands-history","scan-stash",
         "tray-ink",
         "filters",
         "filters-bottom",
@@ -2729,7 +3230,10 @@ fn render_scene(scene: &str, scale: u32, path: &Path, visible: bool) -> Result<(
         "ventor-summed-resists", "verified-signed-resists", "ambiguous-stat-sources",
         "greentusk-local", "greentusk-parried-plural", "speed-global-gloves", "speed-global-ring",
         "ventor-modifiers", "ventor-equal-rolls", "ventor-trade-review",
-        "tools-settings","tools-rules","tools-auto","tools-pull","tools-reset","tools-map","tools-warning","tools-find","tools-wealth","tools-wealth-public","tools-lots","tools-lots-full","tools-lots-error","tools-lots-loading","tools-offline",
+        "tools-sets","tools-line","tools-history","tools-order","tools-draft","tools-settings","tools-rules","tools-auto","tools-pull","tools-reset","tools-map","tools-warning","tools-find","tools-wealth","tools-wealth-image","tools-wealth-tab","tools-wealth-public","tools-lots","tools-lots-full","tools-lots-error","tools-lots-loading","tools-offline",
+        "price-damage-cold","price-damage-lightning","price-damage-both","price-sockets-2","price-sockets-4","price-total-three","price-total-four","price-total-hybrid","price-total-120","price-total-bounds","price-flat-25","price-greentusk","price-variant-2","price-variant-4",
+        "price-unique-nazir","price-unique-nazir-forged","price-unique-faith",
+        "price-unique-lich","price-unique-lich-range","price-unique-knight","price-unique-knight-legacy",
         "price-live-weapon","price-live-global","price-live-allres","price-live-affinity","price-live-vitae","price-live-full",
         "rift-search-error", "rift-offer-error", "rift-no-matches", "rift-both-manual",
         "sable-criteria-before", "sable-criteria-active", "sable-offer-full", "sable-offer-partial", "sable-eye-full", "sable-eye-partial","sable-unmapped",
@@ -2880,16 +3384,11 @@ fn run_inner(
         let settings_valid = settings.is_ok();
         let ledger_valid = ledger.is_ok();
         let mut settings = settings.unwrap_or_default();
-        // Show the browser shortcut on first run. Opening a search always requires a user action.
-        if preview_item || (!harness && !store.data_dir().join("settings.json").exists()) { settings.anonymous_listings=true; }
         let ledger = ledger.unwrap_or_default();
-        KEY_HIDEOUT.store(settings.hideout_shortcut, Ordering::Relaxed);
-        if let Some(key) = parse_key(&settings.item_check_key) {
-            KEY_PRICE.store(key, Ordering::Relaxed);
-        }
-        if let Some(key) = parse_key(&settings.toggle_key) {
-            KEY_SCAN.store(key, Ordering::Relaxed);
-        }
+        // Keep legacy JSON intact. Never let an old shortcut steal Rumours.
+        let key=parse_key(&settings.toggle_key).filter(|k|!matches!(*k,E_KEY|V_KEY|0x30050))
+            .unwrap_or_else(||{settings.toggle_key="Alt+F".into();0x10046});
+        KEY_SCAN.store(key,Ordering::Relaxed);
         let name = w("AnimoriPoeNative");
         let module = GetModuleHandleW(null());
         let class = WNDCLASSW {
@@ -2937,7 +3436,11 @@ fn run_inner(
             0,
             w("Segoe UI").as_ptr(),
         );
-        let listener = !harness && AddClipboardFormatListener(h) != 0;
+        let rkey=parse_key(&settings.rumour_key)
+            .filter(|n|*n!=key && !matches!(*n,E_KEY|V_KEY|0x30050|0x10073))
+            .filter(|n|harness || probe_rumour(h,*n)).unwrap_or(0);
+        KEY_RUMOUR.store(rkey,Ordering::Release);
+        let listener = false;
         let hook = if !harness {
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), module, 0)
         } else {
@@ -2992,7 +3495,6 @@ fn run_inner(
                 c: Controls::default(),
                 item: Value::Null,
                 filters: vec![],
-                pending: None,
                 scan_mouse: null_mut(),
                 return_to: null_mut(),
                 market: None,
@@ -3015,10 +3517,15 @@ fn run_inner(
                 price_placement: None,
                 price_work_area: None,
                 fixture_work_area: None,
+                reader: None,
                 scan: None,
                 prices_update: None,
                 pricing: crate::price_flow::Flow::default(),
                 latest_scan: None,
+                win_card: None,
+        unique_view: Default::default(),
+        chain:Default::default(),
+                scan_notice: None,
                 diag,
                 book,
                 fixture: harness && !preview_item,
@@ -3044,8 +3551,8 @@ fn run_inner(
             } else {
                 app.home();
             }
-            if !harness && (hook.is_null() || !listener) {
-                app.status("Global hotkeys or clipboard listening could not be started.");
+            if !harness && hook.is_null() {
+                app.status("Global hotkeys could not be started.");
             }
         });
 
@@ -3061,6 +3568,11 @@ fn run_inner(
                         app.sheet = desk::Sheet::sample();
                         app.home();
                     }
+                    "scan-ritual"|"scan-expedition"|"scan-islands"|"scan-islands-owned"|"scan-islands-history"|"scan-stash"=>{
+                        if let Err(e)=app.saved_scan_review(scene){eprintln!("Scan failed: {e}");return false;}
+                    }
+                    "unique-log"=>{if let Err(e)=app.prove_unique(){eprintln!("{e}"); return false;}},
+                    "keys-busy"=>{KEY_RUMOUR.store(0,Ordering::Release);app.build_settings();},
                     "home-empty" => app.home(),
                     "filters" | "filters-bottom" => {
                         let input = match filter_panel::visible_sample() {
@@ -3197,7 +3709,10 @@ fn run_inner(
                             eprintln!("Source-aware speed proof: {e:#}"); return false;
                         }
                     }
-                    scene if scene.starts_with("price-live-") => {
+                    "price-damage-cold"|"price-damage-lightning"|"price-damage-both"|"price-sockets-2"|"price-sockets-4"|"price-total-three"|"price-total-four"|"price-total-hybrid"|"price-total-120"|"price-total-bounds"|"price-flat-25"|"price-greentusk"|"price-variant-2"|"price-variant-4" => {
+                        if let Err(e)=app.total_proof(scene) {eprintln!("Totals: {e}");return false;}
+                    }
+                    scene if scene.starts_with("price-live-") || scene.starts_with("price-unique-") => {
                         if let Err(e)=app.review_case(scene) {eprintln!("Review: {e}");return false;}
                     }
                     "ventor-trade-review" => {
@@ -3616,6 +4131,7 @@ fn run_inner(
             }
             let mut m: MSG = std::mem::zeroed();
             while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                if m.message==WM_KEYDOWN && m.wParam==VK_ESCAPE as usize && rumours::escape(m.hwnd){continue}
                 if m.message == WM_KEYDOWN && m.wParam == VK_RETURN as usize
                     && GetKeyState(VK_MENU as i32) >= 0
                     // Offer rows and explicit non-search footer actions retain
@@ -3634,13 +4150,14 @@ fn run_inner(
             }
             true
         };
-        if listener {
-            RemoveClipboardFormatListener(h);
-        }
         if !hook.is_null() {
             UnhookWindowsHookEx(hook);
         }
         crate::overlay::hide();
+        // Drain the last submitted image before destroying the reply HWND.
+        // No WinRT teardown in a thread-local destructor or window callback.
+        let reader = APP.with(|a| a.borrow_mut().as_mut().and_then(|app| app.reader.take()));
+        drop(reader);
         let current_font = APP
             .with(|a| {
                 a.borrow_mut().take().map(|app| {
@@ -3672,4 +4189,17 @@ fn run_inner(
             Err("Win32 UI smoke failed".into())
         }
     }
+}
+
+#[test]
+fn ritual_price_telemetry_excludes_unknown_and_pending_labels() {
+    let labels = ["?", "No quote", "...", "2 c", "~0.3 c", "<0.01 c"].map(|caption| {
+        crate::overlay::Label {
+            caption: caption.into(),
+            box_: crate::ritual_model::Rect {x:0, y:0, w:1, h:1},
+            outside:false,
+        }
+    });
+    assert_eq!(App::priced_labels(&labels), 3);
+    assert_eq!(App::priced_labels(&labels[..3]), 0);
 }

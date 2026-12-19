@@ -4,6 +4,8 @@
 use super::*;
 use crate::desk_ink::{self, Section};
 
+include!("win_bookmarks.rs");
+
 const PAPER: u32 = 0xf0e2ce;
 const INK: u32 = 0x231b18;
 const MUTED: u32 = 0x64534a;
@@ -15,6 +17,8 @@ pub(super) struct Sheet {
     pub when: Option<chrono::DateTime<chrono::Utc>>,
     pub caption: String,
     pub is_fixture: bool,
+    pub tablet_page: bool,
+    pub chart: Option<(String,crate::voyage::Chart)>,
 }
 pub(super) struct RewardRow {
     pub name: String,
@@ -43,6 +47,8 @@ impl Sheet {
             title: "EXPEDITION".into(),
             when: chrono::DateTime::from_timestamp(1_797_266_040, 0),
             is_fixture: true,
+            tablet_page: false,
+            chart: None,
             caption: "SAMPLE DATA   /   no game scan or live quotes".into(),
             rows: [
                 ("Exalted Orb", Some(3), Some(2.4)),
@@ -191,11 +197,16 @@ impl App {
         self.resize(false);
         self.plain_reset("Animori Poe Native | Loot Ledger");
         self.panel_nav(false);
+        if self.win_card.is_some() {
+            self.btn("Show reward list",BACK_TO_LIST,785,608,183);
+            InvalidateRect(self.root,null(),1);
+            return;
+        }
         self.c.table = self.control(
             "LISTBOX",
             "",
             HOME_ROWS,
-            WS_VISIBLE
+            WS_VISIBLE | LBS_NOTIFY as u32
                 | WS_VSCROLL
                 | WS_TABSTOP
                 | LBS_OWNERDRAWFIXED as u32
@@ -207,10 +218,12 @@ impl App {
             149,
         );
         SendMessageW(self.c.table, LB_SETITEMHEIGHT, 0, self.sp(35) as isize);
-        self.c.status = self.label("", 42, 608, 590, 42);
+        if !self.bookmark_footer(){
+        self.c.status = self.label("", 42, 608, 550, 42);
+        if self.sheet.title=="RUNESHAPES"{self.btn("Reset chain",6988,602,602,132);}else{self.btn("Uniques  Alt+V",uniques::OPEN,602,602,132);}
         self.btn("Refresh prices", BREFRESH, 743, 602, 112);
-        self.label(
-            &format!("Price check  {}", self.settings.item_check_key),
+        if self.sheet.title=="RUNESHAPES"{self.btn("Plan / Atlas",6989,865,602,115);}else{self.label(
+            &format!("Rumours  {}",if KEY_RUMOUR.load(Ordering::Relaxed)==0 {"Key busy"}else{&self.settings.rumour_key}),
             865,
             605,
             133,
@@ -222,17 +235,21 @@ impl App {
             633,
             133,
             24,
-        );
+        );}
+        }
         self.refresh_sheet();
         InvalidateRect(self.root, null(), 1);
     }
-    unsafe fn refresh_sheet(&mut self) {
+    pub(super) unsafe fn refresh_sheet(&mut self) {
+        if self.win_card.is_some(){InvalidateRect(self.root,null(),1);return}
+        show(GetDlgItem(self.root,BREFRESH),if self.sheet.chart.is_some(){"Mark owned"}else if self.sheet.title=="RUNESHAPES"{"Carried +1"}else{"Refresh prices"});
+        EnableWindow(GetDlgItem(self.root,BREFRESH),(self.sheet.chart.is_none() && !self.sheet.tablet_page) as i32);
         self.visible_rewards = self
             .sheet
             .rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| !self.below_floor(r))
+            .filter(|(_, r)| self.sheet.title=="RUNESHAPES" || !self.below_floor(r))
             .map(|(i, _)| i)
             .collect();
         SendMessageW(self.c.table, LB_RESETCONTENT, 0, 0);
@@ -242,10 +259,11 @@ impl App {
                 .price
                 .map(|n| r.display(n, &self.book, &self.settings.price_unit))
                 .unwrap_or("No quote".into());
-            self.table_add(&format!("{}: {each}", r.name));
+            if self.sheet.chart.is_some(){self.table_add(&r.name);}
+            else{self.table_add(&format!("{}: {each}", r.name));}
         }
         if self.visible_rewards.is_empty() {
-            self.table_add(if self.sheet.when.is_some() {"No priceable rewards in the latest scan."}else{"No scan yet. Open Ritual, Expedition or a supported stash tab and press the scan hotkey."});
+            self.table_add(if self.sheet.title=="SCAN FAILED" {"Scan failed. No estimates for this screen."}else if self.sheet.when.is_some() {"No priceable rewards in the latest scan."}else{"No scan yet. Open Ritual, Expedition or a supported stash tab and press the scan hotkey."});
         }
         let text = if !self.sheet.caption.is_empty() {
             self.sheet.caption.clone()
@@ -257,13 +275,112 @@ impl App {
         self.status(&text);
         InvalidateRect(self.root, null(), 1);
     }
+    pub(super) unsafe fn recipe_menu(&mut self,open:bool){
+        let i=SendMessageW(self.c.table,LB_GETCURSEL,0,0) as usize;
+        let Some(row)=self.visible_rewards.get(i).and_then(|&i|self.sheet.rows.get(i)) else {self.status("Select the row to inspect or plan first.");return};
+        let Some(at)=self.sheet.when else{return};
+        if self.chain.league!=self.settings.league() || !(0..900).contains(&(chrono::Utc::now()-at).num_seconds()){self.status("Scan a current remnant first.");return}
+        let c=match self.chain.row_choice(&row.name,row.qty){Ok(c)=>c.clone(),Err(s)=>{self.status(s);return}};
+        if !open{self.status(&c.positions());return}
+        let menu=CreatePopupMenu();
+        if menu.is_null(){self.status("Unable to open the recipe menu.");return}
+        let put=|n:usize,text:&str,on:bool|{AppendMenuW(menu,if on {MF_STRING}else{MF_STRING|MF_GRAYED},n,w(text).as_ptr());};
+        put(1,"Pin as reachable NEXT goal (then scan an earlier node)",c.second.is_none());
+        put(2,"Clear next goal",self.chain.target.is_some());
+        put(3,"Atlas: disable transfer on this map (clears chain)",!self.chain.off);
+        put(0,"Local effects   /   > highlighted transfer",false);
+        for (j,e) in c.slots.iter().enumerate(){
+          let n=e.map(|e|e.name()).unwrap_or("unknown");
+          let risk=e.map(|e|e.danger()).unwrap_or("Check tooltip");
+          put(10+j,&format!("{}{}  {n}   /   {risk}",if j==c.cursor || c.second==Some(j){"> "}else{""},j+1),e.is_some());
+        }
+        let active=self.chain.active(self.settings.league());
+        let held=active.iter().map(|e|e.name()).collect::<Vec<_>>().join(", ");
+        put(0,&format!("Confirmed so far: {}",if held.is_empty(){"none"}else{&held}),false);
+        if let Some(j)=c.second {
+          let both=c.slots.get(j).is_some_and(Option::is_some) && c.slots.get(c.cursor).is_some_and(Option::is_some);
+          put(4,"Confirm BOTH marked runes transferred after completion",both&&!self.chain.off&&!self.chain.strip().locked);
+        }
+        if c.second.is_none() && self.chain.can_extra(&c)&&!active.is_empty(){
+         put(0,"Atlas extra   /   confirm only if actually transferred",false);
+         for (j,e) in c.slots.iter().enumerate(){if j!=c.cursor && let Some(e)=e{
+           put(100+j,&format!("Confirm extra {}   /   {}",j+1,e.name()),true)
+         }}
+        }
+        let mut r:RECT=std::mem::zeroed();
+        GetWindowRect(GetDlgItem(self.root,6989),&mut r);
+        let choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTALIGN,r.right,r.top,0,self.root,null()) as usize;
+        DestroyMenu(menu);
+        if self.sheet.when!=Some(at)||self.chain.league!=self.settings.league() {return}
+        match choice{
+         4=>match self.chain.record_row(&c.name,c.qty,at,true){
+            Ok(())=>self.status("Both marked runes confirmed for this chain."),
+            Err(s)=>self.status(s)},
+         1=>match self.chain.pin(&c.name,at){
+            Ok(())=>self.status(&format!("Next goal: {}. Compare earlier choices with Alt+F. Assumes a normal carry.",c.name)),
+            Err(s)=>self.status(s)},
+         2=>{self.chain.target=None;self.status("Next goal cleared.")},
+         3=>{self.chain.clear(true);self.status("Transfer off. Reset chain on the next map.")},
+         10..=99=>if let Some(Some(e))=c.slots.get(choice-10){
+           let (normal,power)=e.description();self.status(&format!("{} / {}. Power: {}",e.name(),normal,power))
+         },
+         100.. =>match self.chain.extra(&c.name,choice-100,at){
+            Ok(e)=>self.status(&format!("Confirmed Atlas extra: {} / {}",e.name(),e.danger())),
+            Err(s)=>self.status(s)},
+         _=>{}
+        }
+    }
+    pub(super) unsafe fn remnant_action(&mut self, reset:bool){
+        if reset{self.chain.clear(false);self.status("New chain. No inherited runes recorded.");return}
+        let i=SendMessageW(self.c.table,LB_GETCURSEL,0,0) as usize;
+        let Some(row)=self.visible_rewards.get(i).and_then(|&i|self.sheet.rows.get(i)) else {self.status("Select the recipe you completed. Other choices are not counted.");return};
+        let Some(at)=self.sheet.when else{return};
+        if self.chain.league!=self.settings.league() || chrono::Utc::now()-at>chrono::Duration::minutes(15){self.status("Scan the current remnant first.");return}
+        if self.chain.row_choice(&row.name,row.qty).is_ok_and(|r|r.second.is_some()){
+            self.status("Two marked runes. Confirm both in Plan / Atlas only after they transfer.");return
+        }
+        match self.chain.record_row(&row.name,row.qty,at,false){
+          Ok(())=>self.status(&format!("Confirmed / {}. Reset at the next expedition.",self.chain.strip().held)),
+          Err(e)=>self.status(e)
+        }
+    }
+    unsafe fn selected_route(&self)->Option<(usize,bool)>{
+        let (league,chart)=self.sheet.chart.as_ref()?;
+        if league!=self.settings.league(){return None}
+        let pos=usize::try_from(SendMessageW(self.c.table,LB_GETCURSEL,0,0)).ok()?;
+        let route=*chart.display_order().get(*self.visible_rewards.get(pos)?)?;
+        Some((route,chart.held(route)?))
+    }
+    pub(super) unsafe fn rumour_action(&mut self,apply:bool){
+        let btn=GetDlgItem(self.root,BREFRESH);
+        let selected=self.selected_route();
+        EnableWindow(btn,selected.is_some() as i32);
+        let Some((i,held))=selected else{return};
+        show(btn,if held{"Clear owned"}else{"Mark owned"});
+        if !apply{return}
+        let Some((league,mut c))=self.sheet.chart.clone()else{return};
+        if c.toggle_ownership(self.store.data_dir(),&league,i).is_err(){
+            self.status("Could not update this league. Scan the chart again.");
+            return
+        }
+        self.replace_chart(c);
+    }
     pub(super) unsafe fn remember_scan(&mut self, result: &Result<crate::scan::Read, String>) {
         match result {
             Ok(read) => self.remember_scan_read(read, chrono::Utc::now()),
             Err(e) => {
-                self.sheet.caption = e.clone();
+                // Never label a previous scan's values as the current result.
+                // Persisted Wealth history and saved Rumours live separately.
+                let rebuild = self.sheet.chart.is_some() || self.win_card.take().is_some() || self.sheet.title=="RUNESHAPES";
+                self.visible_rewards.clear();
+                self.sheet = Sheet {
+                    title: "SCAN FAILED".into(),
+                    when: Some(chrono::Utc::now()),
+                    caption: e.clone(),
+                    ..Default::default()
+                };
                 if matches!(self.mode, Mode::Home) {
-                    self.refresh_sheet();
+                    if rebuild { self.build_home(); } else { self.refresh_sheet(); }
                 }
             }
         }
@@ -282,7 +399,12 @@ impl App {
             &fallback
         };
         let make = |name: String, qty: Option<u32>| {
-            let quote = book.quote(&name, now);
+            let quote = match read {
+                Read::Text(_) | Read::Recipes(_,_) => crate::expedition_prices::quote(book,&name,now),
+                Read::Stash(_) => book.stash_quote(&name, now),
+                Read::Ritual(_) => book.ritual_quote(&name, now).map(|(q, _)| q),
+                Read::Chart(_) => None,
+            };
             RewardRow {
                 name,
                 qty,
@@ -304,9 +426,26 @@ impl App {
                         }
                         row
                     })
+                    .chain(s.cells.iter().filter(|cell|cell.name.is_none()).map(|cell| {
+                        let family=s.families.iter().find(|(area,_)|*area==cell.rect);
+                        let item=family.map(|(_,label)|match *label {
+                            "Omen" => "Omen (type unknown)".to_owned(),
+                            name if name.starts_with("Guiding Palm of ") => format!("{name} (icon only)"),
+                            name => format!("{name} (variant unknown)"),
+                        })
+                            .unwrap_or_else(|| if s.placement.is_some_and(|g| cell.rect.h * 5 > g.h) {
+                                "Unidentified gear (check tooltip; no quote)".to_owned()
+                            } else { "Unidentified item".to_owned() });
+                        let name=if let Some(grid)=s.placement.filter(|g|g.w>0 && g.h>0 && g.contains(cell.rect)) {
+                            let x=((cell.rect.x-grid.x)*12+grid.w/2)/grid.w;
+                            let y=((cell.rect.y-grid.y)*10+grid.h/2)/grid.h;
+                            format!("{}{} · {item}",char::from(b'A'+x.clamp(0,11) as u8),y+1)
+                        } else {item};
+                        RewardRow{name,qty:None,price:None,stale:None}
+                    }))
                     .collect::<Vec<_>>(),
                 if s.placement.is_some() {
-                    "Ritual: unit prices; unique prices are ordinary base estimates."
+                    "Ritual · ? needs identification · ~ base estimate"
                 } else if !s.found.is_empty() {
                     "Only part of the Ritual grid could be verified. Confirmed rewards below; no on-screen labels."
                 } else {
@@ -315,14 +454,55 @@ impl App {
             ),
             Read::Stash(s) => (
                 format!("{} STASH", s.tab.to_ascii_uppercase()),
-                s.names
-                    .iter()
-                    .map(|n| make(n.clone(), None))
-                    .collect::<Vec<_>>(),
-                "Stash · unit prices; no inferred stack size.",
+                {
+                    // Same grouping as Wealth Tracker. Keep unverified units visible,
+                    // but never ask a feed to price an unrecognized stack or prefix.
+                    let (items, _) = crate::counts::rows(s);
+                    let mut rows: Vec<_> = items.into_iter()
+                        .map(|entry| make(entry.name, Some(entry.qty))).collect();
+                    let mut cropped = 0;
+                    for (i, cell) in s.cells.iter().enumerate() {
+                        let qty = s.counts.get(i).copied().flatten().filter(|&n| n > 0);
+                        if cell.name.is_some() && qty.is_some() { continue; }
+                        if cell.rect.w <= 0 || cell.rect.h <= 0 {
+                            cropped += 1;
+                            continue;
+                        }
+                        let name = cell.name.as_ref().map(|n| format!("{n} (quantity unread)"))
+                            .unwrap_or_else(|| format!("Unidentified stack at {},{} (excluded)", cell.rect.x, cell.rect.y));
+                        rows.push(RewardRow { name, qty, price: None, stale: None });
+                    }
+                    if cropped > 0 {
+                        rows.push(RewardRow { name: format!("{cropped} clipped slots (excluded)"),
+                            qty: None, price: None, stale: None });
+                    }
+                    rows
+                },
+                if s.cells.is_empty() { "No occupied slots detected. No subtotal." }
+                else if s.tab=="Tablets (visible page)" { "Visible page only · One tablet per slot · Rolls unverified, no quote." }
+                else { "Stash · Counted stacks grouped by item. Unread slots excluded." },
+            ),
+            Read::Chart(c)=>(
+                "ISLAND RUMOURS".into(),
+                c.rows().into_iter().map(|(_,_,name)| RewardRow{name,qty:None,price:None,stale:None}).collect(),
+                if c.scope.is_some() {"Double-click to toggle owned."}else{"Optional bookmark. Confirm the point and active Sagas before saving."},
+            ),
+            // These rows have already passed the panel detector. Preserve
+            // unpriced skill/support choices and explicitly unread rows.
+            Read::Recipes(lines,_) => (
+                "RUNESHAPES".into(),
+                lines.iter().map(|line|{
+                    let (name,qty)=crate::prices::reward_parts(&line.text);
+                    make(name.into(),qty)
+                }).collect(),
+                if lines.iter().all(|l|crate::runeshape::gem_label(&l.text).is_some()){
+                    "Skill and support rewards. No exact gem quotes. Select a row for rune details."
+                }else{
+                    "Select a row for slots. Plan / Atlas for details. Confirm only completed transfers. Reset on a new map."
+                },
             ),
             Read::Text(lines) => (
-                String::from("EXPEDITION"),
+                "EXPEDITION".into(),
                 crate::prices::reward_lines(
                     &lines.iter().map(|x| x.text.clone()).collect::<Vec<_>>(),
                     book,
@@ -330,35 +510,69 @@ impl App {
                 .into_iter()
                 .map(|r| make(r.name, r.count_known.then_some(r.count)))
                 .collect::<Vec<_>>(),
-                "Expedition · totals only where a quantity was read.",
+                "Expedition · Pick = highest fresh, counted stack.",
             ),
         };
+        if let Read::Text(lines)=read && let Some(i)=crate::prices::top_stack(lines,book,now){
+            let (name,count)=crate::prices::reward_parts(&lines[i].text);
+            if let Some(row)=rows.iter_mut().find(|r|r.qty==count&&r.name.eq_ignore_ascii_case(name)){
+                row.name=format!("Pick · {}",row.name);
+            }
+        }
         rows.sort_by(|a, b| match (a.order(), b.order()) {
             (Some(x), Some(y)) => y.total_cmp(&x),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             _ => std::cmp::Ordering::Equal,
         });
-        let suffix = self.pricing.state(Instant::now()).unwrap_or(
-            if rows.iter().all(|r| r.price.is_none()) {
-                "No quote for these rewards in the current feeds."
+        if let Read::Chart(c)=read{
+            let mut original:Vec<_>=rows.into_iter().map(Some).collect();
+            rows=c.display_order().into_iter().filter_map(|i|original.get_mut(i)?.take()).collect();
+        }
+        let suffix = if matches!(read,Read::Chart(_)) || matches!(read,Read::Recipes(..)) && crate::price_flow::demand(read).is_empty(){""}else{self.pricing.state(Instant::now()).unwrap_or(
+            if !rows.is_empty() && rows.iter().all(|r| r.price.is_none()) {
+                "No usable quotes. Check the league or refresh prices."
             } else {
                 ""
             },
-        );
+        )};
         let age = rows.iter().filter_map(|r| r.stale).max();
         let stale = age
             .map(|m| format!(" Cached estimates up to {m}m old."))
             .unwrap_or_default();
+        let caption=if let Read::Chart(c)=read {
+            let (_,detail)=c.items.notes(book,self.settings.league(),&self.settings.price_unit,now,self.pricing.is_loading());
+            if c.visible==0 {format!("Saved observations only. {message}")}
+            else{format!("{detail} {message}")}
+        }else if matches!(read,Read::Stash(s) if s.tab=="Tablets (visible page)"){
+            message.into()
+        }else if let Read::Stash(s)=read{
+            let value=self.stash_summary(s,now);
+            format!("{value}  {suffix}{stale}")
+        }else{format!("{message} {suffix}{stale}")};
+        let was_prize=self.win_card.is_some();
+        if self.sheet.when!=Some(stamp) {
+            self.win_card=match read {Read::Ritual(b)=>b.prize.clone(),_=>None};
+        }
+        if let Read::Recipes(lines,marks)=read{
+            self.chain.observe(self.settings.league(),stamp,crate::runeshape::Choice::from_scan(lines,marks));
+        }
+        let rebuild=(self.sheet.title=="RUNESHAPES")!=matches!(read,Read::Recipes(..)) || was_prize!=self.win_card.is_some() || match (&self.sheet.chart,read) {
+            (Some((_,old)),Read::Chart(c))=>self.sheet.when!=Some(stamp)||old.scope!=c.scope,
+            (None,Read::Chart(_))|(Some(_),_)=>true,
+            _=>self.sheet.when.is_none()&&!self.c.a.is_null(),
+        };
         self.sheet = Sheet {
             title,
             rows,
             when: Some(stamp),
-            caption: format!("{message} {suffix}{stale}"),
+            caption,
             is_fixture: false,
+            tablet_page: matches!(read,Read::Stash(s) if s.tab=="Tablets (visible page)"),
+            chart: if let Read::Chart(c)=read{Some((self.settings.league().to_owned(),c.clone()))}else{None},
         };
         if matches!(self.mode, Mode::Home) {
-            self.refresh_sheet();
+            if rebuild{self.build_home()}else{self.refresh_sheet()}
         }
     }
 
@@ -398,13 +612,14 @@ impl App {
             416,
             95,
         );
-        self.label("In-person trades", 51, 463, 153, 25);
-        self.c.person = self.check(1044, self.settings.trade_in_person, 461, 461);
+        self.label("Scans only · no manual item search",51,463,403,24);
+        self.c.person = self.check(1044,self.settings.trade_in_person,461,461);
+        ShowWindow(self.c.person,SW_HIDE);
         self.label("Scan window", 527, 343, 155, 24);
         self.c.d = self.edit(&self.settings.toggle_key.clone(), 786, 336, 166);
-        self.label("Price check", 527, 383, 155, 24);
-        self.c.b = self.edit(&self.settings.item_check_key.clone(), 786, 376, 166);
-        SetWindowSubclass(self.c.b, Some(shortcut_field), 1, 0);
+        self.label("Island Rumours",527,383,155,24);
+        self.c.b=self.edit(&self.settings.rumour_key.clone(),786,376,166);
+        SetWindowSubclass(self.c.b,Some(shortcut_field),1,0);
         SetWindowSubclass(self.c.d, Some(shortcut_field), 1, 0);
         self.label("Start with Windows", 527, 423, 161, 24);
         let startup = !self.fixture && crate::install::current_is_installed();
@@ -416,8 +631,10 @@ impl App {
             421,
         );
         EnableWindow(self.c.startup, (startup && state.is_ok()) as i32);
-        self.label("F5: Send /hideout", 527, 463, 155, 24);
-        self.c.hideout = self.check(1042, self.settings.hideout_shortcut, 938, 461);
+        self.label("Change the key if another overlay uses it.", 527, 463, 412, 24);
+        self.c.hideout = self.check(1042, false, 938, 461);
+        EnableWindow(self.c.hideout,0);
+        ShowWindow(self.c.hideout,SW_HIDE);
         self.label(
             "Manual capture · one frame per scan",
             42,
@@ -426,7 +643,8 @@ impl App {
             24,
         );
         self.c.status = self.label(
-            if !self.settings_valid {
+            if KEY_RUMOUR.load(Ordering::Relaxed)==0 {BUSY_KEY}
+            else if !self.settings_valid {
                 "Settings could not be read; old file will be kept."
             } else {
                 ""
@@ -454,9 +672,9 @@ impl App {
         // Keep the draft checkbox alive while Advanced is collapsed. Only Save
         // commits the user's choice; switching sheets abandons it as before.
         self.c.c = self.check(1041, self.settings.anonymous_listings, 42, 621);
-        if !self.advanced { ShowWindow(self.c.c, SW_HIDE); }
+        ShowWindow(self.c.c, SW_HIDE);
         if self.advanced {
-            self.label("Browser trade search", 67, 621, 166, 25);
+            self.label("Scan estimates", 48, 621, 166, 25);
             self.btn("Refresh poe.ninja", BREFRESH, 238, 612, 155);
             if !self.fixture && crate::public_release::installed_launcher().is_some() {
                 self.btn(if self.public_check.is_some() { "Checking..." } else { "Check for updates" }, UPDATE_PUBLIC, 410, 612, 160);
@@ -753,23 +971,27 @@ impl App {
         }
     }
     pub(super) unsafe fn paint_desktop(&self, dc: HDC) {
-        if matches!(self.mode,Mode::Tools){self.paint_tools(dc);return;}
+        if matches!(self.mode,Mode::Tools|Mode::Uniques){self.paint_tools(dc);return;}
         let Some(kind) = self.paint_section() else {
             return;
         };
         match self.mode {
             Mode::Home => {
+                if let Some(card)=&self.win_card {
+                    let mut rc:RECT=std::mem::zeroed();
+                    GetClientRect(self.root,&mut rc);
+                    desk_ink::max_win(dc,rc.right,rc.bottom,card,true);
+                    return;
+                }
                 let top = self
                     .visible_rewards
                     .first()
                     .and_then(|i| self.sheet.rows.get(*i));
-                let label = top.map(|r| r.name.as_str()).unwrap_or("TOP STACK");
-                let value = top
-                    .and_then(|r| {
-                        r.stack()
-                            .map(|p| r.display(p, &self.book, &self.settings.price_unit))
-                    })
-                    .unwrap_or("—".into());
+                let chart=self.sheet.title=="ISLAND RUMOURS";
+                let label=if self.sheet.title=="RUNESHAPES"{"CHOICES"}else if chart{"RUMOURS"}else if top.is_some_and(|r|r.qty.is_none()){"BEST UNIT"}else{"TOP STACK"};
+                let value=if chart || self.sheet.title=="RUNESHAPES" {self.sheet.rows.len().to_string()}else{top
+                    .and_then(|r|r.order().map(|p|r.display(p,&self.book,&self.settings.price_unit)))
+                    .filter(|s|s.len()<=7).unwrap_or("—".into())};
                 desk_ink::paint(
                     self.root,
                     dc,
@@ -777,17 +999,18 @@ impl App {
                     &if self.sheet.title.is_empty() {
                         "NO SCAN YET".into()
                     } else {
-                        format!("{}   /   LATEST SCAN", self.sheet.title)
+                        if self.sheet.chart.as_ref().is_some_and(|(_,c)|c.visible==0){"ISLAND RUMOURS   /   HISTORY".into()}
+                        else{format!("{}   /   LATEST SCAN", self.sheet.title)}
                     },
                     label,
                     &value,
                 );
                 for (s, x, z) in [
                     ("Rank", 45, 44),
-                    ("Reward", 100, 500),
-                    ("Qty", 641, 74),
-                    ("Per item", 751, 107),
-                    ("Per stack", 889, 105),
+                    (if chart{"Rumour / island"}else{"Reward"}, 100, 500),
+                    (if chart{""}else{"Qty"}, 641, 74),
+                    (if chart{""}else{"Per item"}, 751, 107),
+                    (if chart{""}else{"Per stack"}, 870, 95),
                 ] {
                     let r = RECT {
                         left: self.sp(x),
@@ -797,7 +1020,14 @@ impl App {
                     };
                     literal(dc, self.font, s, r, MUTED, DT_SINGLELINE | DT_VCENTER);
                 }
-                let title = if self.sheet.is_fixture {
+                let title = if let Some((league,c))=&self.sheet.chart {
+                    if c.visible==0 {"Saved routes".into()}
+                    else if league==self.settings.league() {
+                        c.items.notes(&self.book,league,&self.settings.price_unit,chrono::Utc::now(),self.pricing.is_loading()).0
+                    }else{"Scan this league again".into()}
+                }else if self.sheet.tablet_page {
+                    "Icon scan · Base only".into()
+                }else if self.sheet.is_fixture {
                     "Fixture scan".into()
                 } else {
                     self.sheet
@@ -821,11 +1051,15 @@ impl App {
                 literal(
                     dc,
                     self.font,
-                    &format!(
+                    &if let Some((_,c))=&self.sheet.chart{
+                        format!("{} on screen · {} earlier",c.visible,c.stops.len()-c.visible)
+                    }else if self.sheet.tablet_page {
+                        "Visible page · No subtotal".into()
+                    }else{format!(
                         "{} rewards · {}",
                         self.visible_rewards.len(),
                         self.settings.price_unit
-                    ),
+                    )},
                     RECT {
                         left: self.sp(184),
                         top: self.sp(378),
@@ -885,7 +1119,8 @@ impl App {
     pub(super) unsafe fn draw_sheet_row(&self, d: &DRAWITEMSTRUCT) {
         let r = d.rcItem;
         let i = d.itemID as usize;
-        let col = if i == 0 && !self.visible_rewards.is_empty() {
+        let col = if self.sheet.chart.is_some() && d.itemState & ODS_SELECTED != 0 {0xd7ac80}
+        else if i == 0 && !self.visible_rewards.is_empty() {
             0xe8d5bf
         } else {
             PAPER
@@ -920,6 +1155,7 @@ impl App {
             .and_then(|i| self.sheet.rows.get(*i))
         {
             txt(&format!("{:02}", i + 1), 5, 45, 0);
+            if self.sheet.title=="ISLAND RUMOURS"{txt(&row.name,58,826,0);return}
             txt(&row.name, 58, 510, 0);
             txt(
                 &row.qty.map(|v| v.to_string()).unwrap_or("—".into()),
@@ -930,7 +1166,7 @@ impl App {
             txt(
                 &row.price
                     .map(|n| row.display(n, &self.book, &self.settings.price_unit))
-                    .unwrap_or("—".into()),
+                    .unwrap_or("No quote".into()),
                 694,
                 88,
                 DT_RIGHT,
@@ -943,13 +1179,16 @@ impl App {
                     } else {
                         "—".into()
                     }),
-                827,
-                86,
+                801,
+                93,
                 DT_RIGHT,
             );
         } else if i == 0 {
             txt(
-                if self.sheet.when.is_some() {
+                if self.sheet.title=="SCAN FAILED" { &self.sheet.caption }
+                else if self.sheet.rows.is_empty() && self.sheet.title.ends_with(" STASH") {
+                    "No occupied slots detected. No subtotal."
+                } else if self.sheet.when.is_some() {
                     "No priced rows in this scan."
                 } else {
                     "No scan yet. Open Ritual, Expedition or a supported stash tab and press the scan hotkey."
@@ -1080,13 +1319,20 @@ impl App {
         draw(90,l.profile-1,290,1,0xbca998);
         draw(18,l.estimate,434,53,0x2b2422);
         draw(18,l.estimate,3,53,0xac242a);
-        desk_ink::price_stamp(dc,f(31,l.estimate+10,130,27),"LISTED RANGE",self.dpi,2,0x2b2422,0xf0e2ce,17);
+        let pair=(!self.fixture).then(||crate::unique_reference::identity(&self.item)).flatten();
+        let base=pair.and_then(|(name,ty,corr)|crate::unique_reference::lookup(
+            &self.book,self.settings.league(),name,ty,corr,chrono::Utc::now()));
+        let venue=base.as_ref().map(|p|format!("poe.ninja · {}m ago",p.minutes));
+        desk_ink::price_stamp(dc,f(31,l.estimate+10,130,27),if pair.is_some(){"BASE VALUE"}else{"LISTED RANGE"},self.dpi,2,0x2b2422,0xf0e2ce,17);
         let mut ledger:RECT=std::mem::zeroed();
         let slots=if GetClientRect(self.c.table,&mut ledger)!=0 {ledger.bottom/self.sp(paper::OFFER_H).max(1)}else{0};
         let top=SendMessageW(self.c.table, LB_GETTOPINDEX, 0, 0).max(0) as usize;
         let span=self.offer_rows.iter().skip(top).take(slots as usize).filter_map(|r|self.offers.get(r.offer)).collect::<Vec<_>>();
-        let sample=if self.fixture{"SAMPLE LISTINGS"}else{"LIVE ON TRADE"};
-        let value=if let Some(first)=span.first() {
+        let sample=if pair.is_some(){venue.as_deref().unwrap_or("poe.ninja")}
+            else if self.fixture{"SAMPLE LISTINGS"}else{"OFFICIAL TRADE"};
+        let value=if pair.is_some(){
+            base.map(|p|p.text).unwrap_or_else(||if self.pricing.is_loading(){"Checking...".into()}else{"No quote".into()})
+        }else if let Some(first)=span.first() {
             if span.iter().any(|r|r.currency != first.currency) {
                 "Mixed currencies".to_owned()
             } else if span.iter().all(|r|r.price.is_finite()&&r.price>0.) {
@@ -1102,12 +1348,12 @@ impl App {
         } else if let Some(results)=&self.offer_window {
             if results.total==0 {"No matches".to_owned()} else {"No priced lots".to_owned()}
         } else {
-            if self.fixture{"Not searched"}else{"Browser only"}.to_owned()
+            if self.fixture{"Not searched"}else{"PoE Trade"}.to_owned()
         };
         let value_font=if span.is_empty() || value.chars().count()>13{ui}else{big};
         literal(dc,value_font,&value,f(166,l.estimate+1,122,48),0xf0e2ce,left);
         literal(dc,small,sample,f(304,l.estimate+7,133,19),0xc6b3a4,right);
-        literal(dc,small,if self.fixture{"Visible asks · Not a market estimate"}else{"No live feed in this app"},f(236,l.estimate+28,201,18),0xc6b3a4,right);
+        literal(dc,small,if pair.is_some(){"Excludes rolls and sockets"}else if self.fixture{"Visible asks · Not a market estimate"}else{"Official site in a separate window"},f(236,l.estimate+28,201,18),0xc6b3a4,right);
         if let Some(results)=&self.offer_window {
             literal(dc,ui,&format!("{} / {}",span.len(),results.total),f(22,l.source,75,26),0xc6b3a4,left);
         }

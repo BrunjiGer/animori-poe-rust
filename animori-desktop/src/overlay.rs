@@ -19,7 +19,10 @@ pub struct Label {
     pub caption: String,
     pub outside: bool,
 }
+#[path="overlay_recipes.rs"]pub(crate) mod recipes;
 pub struct Header {
+    pub recipes:Vec<crate::runeshape::Hint>,
+    pub prize: Option<std::sync::Arc<crate::ritual::Prize>>,
     pub at: (i32, i32),
     pub caption: String,
     pub pane: Option<Rect>,
@@ -59,7 +62,7 @@ const CRIMSON: (u32, u32, u32) = (0x2a23a9, 0x818de3, 0xe7f6ff);
 const CHARCOAL: (u32, u32, u32) = (0x22242b, 0x525765, 0xe7f6ff);
 fn neutral(s: &str) -> bool {
     let s = s.trim();
-    s == "?"
+    matches!(s, "?" | "No quote" | "...")
         || s.starts_with('~')
         || s.starts_with("Checking prices")
         || s.starts_with("No price data")
@@ -95,13 +98,13 @@ pub unsafe fn refresh(game: HWND, frame: Frame, labels: Vec<Label>, header: Head
             return None;
         }
         s.labels = labels;
-        if !header.caption.contains("Loading prices") && s.header.as_ref().is_some_and(|h|h.caption.contains("Loading prices")){
+        if header.recipes.is_empty() && !header.caption.contains("Loading prices") && s.header.as_ref().is_some_and(|h|h.caption.contains("Loading prices")){
             s.expires=Instant::now()+Duration::from_secs(5);
         }
         s.header = Some(header);
         Some(s.hwnd)
     });
-    hwnd.is_some_and(|h| InvalidateRect(h, null(), 0) != 0)
+    hwnd.is_some_and(|h| InvalidateRect(h, null(), 0) != 0 && recipes::rebind())
 }
 
 fn top_quote(labels: &[Label]) -> Option<usize> {
@@ -178,6 +181,16 @@ unsafe fn draw(
         },
         clear,
     );
+    if let Some(h)=header && !h.recipes.is_empty(){recipes::paint(dc,frame,&h.recipes);return;}
+    if let Some(card)=header.and_then(|h|h.prize.as_ref()) {
+        let w=scale(740).min(frame.width*4/5).min(frame.height*7/5);
+        let h=w*56/100;
+        let save=SaveDC(dc);
+        SetViewportOrgEx(dc,(frame.width-w)/2,(frame.height-h)/2,null_mut());
+        crate::desk_ink::max_win(dc,w,h,card,false);
+        RestoreDC(dc,save);
+        return;
+    }
     let dpi = scale(100) as f64 / 100.0;
     let small = compact_font(dpi, 11);
     let old = SelectObject(dc, font as HGDIOBJ);
@@ -193,11 +206,7 @@ unsafe fn draw(
         }
         let raw = aligned(label, frame);
         let unknown = neutral(&label.caption);
-        let caption = w(if label.caption.trim() == "?" {
-            "No quote"
-        } else {
-            label.caption.trim()
-        });
+        let caption = w(label.caption.trim());
         SelectObject(dc, font as HGDIOBJ);
         let mut size = SIZE { cx: 0, cy: 0 };
         GetTextExtentPoint32W(dc, caption.as_ptr(), caption.len() as i32 - 1, &mut size);
@@ -396,6 +405,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     }
 }
 pub unsafe fn hide() {
+    recipes::release();
     if let Some(s) = SCENE.with(|slot| slot.try_borrow_mut().ok().and_then(|mut m| m.take())) {
         KillTimer(s.hwnd, 124);
         DestroyWindow(s.hwnd);
@@ -474,7 +484,7 @@ pub unsafe fn present_scene(
             labels,
             // A cold multi-category request can take longer than five seconds.
             // Never revive a popup after input, losing focus or a geometry change.
-            expires: Instant::now()+if header.as_ref().is_some_and(|h|h.caption.contains("Loading prices")) {
+            expires: Instant::now()+if header.as_ref().is_some_and(|h|!h.recipes.is_empty()){Duration::from_secs(60)}else if header.as_ref().is_some_and(|h|h.caption.contains("Loading prices")) {
                 Duration::from_secs(18)
             } else {Duration::from_secs(5)},
             header,
@@ -573,6 +583,18 @@ pub fn render_fixture(path: &std::path::Path, dpi_percent: u32) -> Result<(), St
             outside: false,
         })
         .collect();
+        let header = Header {recipes:vec![],prize:None,
+            at: ((14.0 * scale) as i32, (54.0 * scale) as i32),
+            pane: None,
+            caption: "Ritual · 2/3 estimated · each".into(),
+        };
+    proof_pixels(frame,scale,labels,header,None,path)
+}
+pub(super) fn recipe_preview(shot:&crate::scan::Shot, header:Header, path:&std::path::Path)->Result<(),String>{
+    if header.recipes.is_empty() || !crate::visible_probe::is_private(){return Err("Need the isolated desktop and a recognized recipe.".into())}
+    proof_pixels(Frame{origin:shot.origin,width:shot.width as i32,height:shot.height as i32,dpi:96},1.,vec![],header,Some(shot),path)
+}
+fn proof_pixels(frame:Frame,scale:f64,labels:Vec<Label>,header:Header,input:Option<&crate::scan::Shot>,path:&std::path::Path)->Result<(),String>{
     unsafe {
         let dc = CreateCompatibleDC(null_mut());
         if dc.is_null() {
@@ -593,12 +615,7 @@ pub fn render_fixture(path: &std::path::Path, dpi_percent: u32) -> Result<(), St
         }
         let old = SelectObject(dc, bitmap as HGDIOBJ);
         let font = font(scale);
-        let header = Header {
-            at: ((14.0 * scale) as i32, (54.0 * scale) as i32),
-            pane: None,
-            caption: "Ritual · 2/3 estimated · each".into(),
-        };
-        draw(dc, frame, &labels, Some(&header), font, scale, 0x181415);
+        draw(dc, frame, &labels, Some(&header), font, scale, MASK);
         GdiFlush();
         let raw = std::slice::from_raw_parts(
             bits.cast::<u8>(),
@@ -606,13 +623,20 @@ pub fn render_fixture(path: &std::path::Path, dpi_percent: u32) -> Result<(), St
         );
         let pixels: Vec<_> = raw
             .chunks_exact(4)
-            .flat_map(|p| [p[2], p[1], p[0]])
+            .enumerate().flat_map(|(i,p)|{
+              let mask=MASK.to_le_bytes();
+              if p[..3]==[mask[2],mask[1],mask[0]] {
+                if let Some(shot)=input{return [shot.bgra[i*4+2],shot.bgra[i*4+1],shot.bgra[i*4]]}
+                return [0x18,0x14,0x15];
+              }
+              [p[2],p[1],p[0]]
+            })
             .collect();
         SelectObject(dc, old);
         DeleteObject(font as HGDIOBJ);
         DeleteObject(bitmap as HGDIOBJ);
         DeleteDC(dc);
-        if ![[0xa9, 0x23, 0x2a], [0xf4, 0xe7, 0xd1], [0x1d, 0x1a, 0x22]]
+        if input.is_none() && ![[0xa9, 0x23, 0x2a], [0xf4, 0xe7, 0xd1], [0x1d, 0x1a, 0x22]]
             .into_iter()
             .all(|c| pixels.chunks_exact(3).any(|p| p == c))
         {

@@ -587,7 +587,7 @@ unsafe fn paint_art(
             ],
             PAPER,
         );
-        c.label(43, 376, "PRICE SHEET", 23, INK, true, 0);
+        c.label(43, 376, if context.starts_with("ISLAND RUMOURS"){"ROUTES"}else{"PRICE SHEET"}, 23, INK, true, 0);
     }
     RestoreDC(dc, saved);
 }
@@ -607,4 +607,41 @@ pub(crate) unsafe fn tools_banner(dc:HDC,scale:f64,caption:&str,num:i32){
  c.label(802,68,&format!("/ 0{num}"),25,PAPER,true,0);
  c.brand(949,84,36);
  RestoreDC(dc,old);
+}
+
+/// Both the actual result surface and the ledger use the same Ink drawing.
+pub(crate) unsafe fn max_win(dc:HDC, width:i32, height:i32, award:&crate::ritual::Prize, ledger:bool) {
+    if width<200 || height<100 {return}
+    let h=if ledger {666} else {566};
+    let c=Canvas {dc,sx:width as f32/1010.,sy:height as f32/h as f32};
+    let save=SaveDC(dc);
+    c.rect(0,0,1010,h,NIGHT);
+    c.rect(0,0,1010,46,HEADER);
+    c.rect(0,46,1010,47,0x6b5650);
+    c.poly(&[(23,13),(135,5),(131,31),(19,39)],PAPER);
+    c.label(28,13,"ANIMORI POE",17,INK,true,35);
+    c.label(158,16,"BLACK MARKET PRESS",12,TAUPE,false,0);
+    let hero=&[(0,242),(228,158),(688,76),(837,99),(1010,52),(1010,425),(854,454),(455,464),(498,416),(0,478)];
+    c.poly(hero,CRIMSON); c.dash(hero);
+    c.poly(&[(0,439),(370,291),(258,433),(0,520)],0x82212b);
+    c.poly(&[(565,167),(964,105),(999,392),(530,442)],PAPER);
+    c.poly(&[(546,197),(982,155),(981,392),(535,420)],INK);
+    let (x,y,tw)=(c.x(556),c.y(181),c.x(410));
+    let th=(tw*award.height/award.width).min(c.y(214));
+    let mut temp=vec![0u8;(tw*th*4) as usize];
+    resample_bgra(&award.pixels,award.width,award.height,&mut temp,tw,th);
+    SetDIBitsToDevice(dc,x,y,tw as u32,th as u32,0,0,0,th as u32,temp.as_ptr().cast(),
+        &bitmap_info(tw,th),DIB_RGB_COLORS);
+    c.label(54,94,"RITUAL FAVOURS    /    HIGH-VALUE REWARD",16,PAPER,false,56);
+    c.label(48,104,"MAX",154,PAPER,true,59);
+    c.poly(&[(54,317),(502,263),(478,431),(28,487)],PAPER);
+    c.label(88,282,"WIN",150,INK,true,63);
+    c.poly(&[(396,466),(1004,419),(990,508),(361,552)],PAPER);
+    c.label(467,455,&award.name.to_ascii_uppercase(),59,INK,true,44);
+    if ledger {
+        c.rect(35,581,976,582,0x6b5650);
+        c.label(44,608,"RITUAL    /    SEEN IN FAVOURS",19,PAPER,true,0);
+        c.label(382,612,"ESC    /    BACK TO REWARDS",14,TAUPE,false,0);
+    } else {c.label(30,521,"ESC   /   DISMISS",14,TAUPE,false,0);}
+    RestoreDC(dc,save);
 }

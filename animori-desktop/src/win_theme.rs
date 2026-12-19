@@ -80,7 +80,7 @@ unsafe fn region(parent: HWND, child: HWND) -> POINT {
 }
 fn accents(state: Palette, p: POINT, id: HWND, field: bool) -> (u32, u32) {
     match state.mode {
-        Mode::Tools if (130.0..593.0).contains(&(p.y as f64 / state.dpi))=>(INK,if field {FILL}else{PAPER}),
+        Mode::Tools | Mode::Uniques if (130.0..593.0).contains(&(p.y as f64 / state.dpi))=>(INK,if field {FILL}else{PAPER}),
         Mode::Filters if (195.0..518.0).contains(&(p.y as f64 / state.dpi)) => {
             (INK, if field { FILL } else { PAPER })
         }
@@ -486,6 +486,7 @@ pub(super) fn is_primary(id: i32) -> bool {
         Mode::Filters => id == filter_panel::F_NAV || filter_panel::FiltersUi::install_id(id),
         Mode::Settings => id == BSETTINGS || id == BSAVE,
         Mode::Farm => id == BSAVE,
+        Mode::Uniques => id==6985,
         Mode::Tools => id==tools::APPLY || TOOL_PAGE.with(|p|p.get()==id),
         Mode::Price => id == BCHECK,
     })
@@ -525,9 +526,9 @@ pub(super) unsafe fn price_editorial_button(d:&DRAWITEMSTRUCT)->bool {
         BCLOSE => (0x141212,"×".into(),15,0xc6b3a4,false),
         price_view::PIN => (0x141212, if label=="Pin" {"⌖".into()}else{"◆".into()},15,0xc6b3a4,false),
         price_view::PRICE_ADVANCED => (0x141212, "⚙".into(),16,0xc6b3a4,false),
-        BOPEN => (paper::NIGHT,"Open on PoE Trade ↗".into(),12,if d.itemState & ODS_DISABLED!=0 {0x92837a}else{0xf0e2ce},false),
+        BOPEN => (paper::NIGHT,label,12,if d.itemState & ODS_DISABLED!=0 {0x92837a}else{0xf0e2ce},false),
         price_view::NAME_BASE_TRADE => (paper::NIGHT,label,12,0xe0c8b2,false),
-        BCHECK => (0x2b2422, if d.rcItem.right>price_scale_px(85)||label=="Trade" {label}else{"Refresh".into()},11,
+        BCHECK => (0x2b2422, if d.rcItem.right>price_scale_px(85)||label=="Browser" {label}else{"Refresh".into()},11,
             if d.itemState & ODS_DISABLED!=0 {0x92837a}else{0xf0e2ce},false),
         price_view::PROFILE_FIRST..=price_view::PROFILE_LAST if label.starts_with("◈") =>
             (0xac242a,label,13,0xf5e8d1,true),

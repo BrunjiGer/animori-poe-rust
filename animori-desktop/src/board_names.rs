@@ -36,7 +36,7 @@ pub fn detect(lines: &[Line], width: u32, height: u32, origin: (i32, i32)) -> Op
     let cx = |r: Rect| r.x + r.w / 2;
     let tribute = match tributes.as_slice() { [r] => Some(*r), [] => None, _ => return None };
     // Either the ornate title or the balance can be hidden by the item
-    // tooltip. Without the balance, require an actual purchase tooltip as
+    // tooltip. Without the balance, require confirmed visual matches as
     // independent evidence; without the title, the balance is mandatory.
     let head = match heads.as_slice() {
         [r] => *r,
@@ -52,20 +52,22 @@ pub fn detect(lines: &[Line], width: u32, height: u32, origin: (i32, i32)) -> Op
         || tribute.is_some_and(|balance| (cx(balance) - x).abs() > px(32.)
             || !(px(15.)..=px(76.)).contains(&(balance.y - head.y)))
     { return None; }
-    if tribute.is_none() { return None; }
+    // If the counter is unreadable, require the independent title, footer
+    // and a match from the slot classifier before presenting a board.
+    if tribute.is_none() && !cfg!(feature="review-search") { return None; }
     // Only inspect the interior of the rewards panel. No mouse events, tooltip
     // iteration, stored account state, or attempt to read the player's inventory.
-    let pane=Rect{x:x-px(159.),y:head.y+px(57.),w:px(318.),h:footer.y-head.y-px(94.)};
+    let pane=Rect{x:cx(*footer)-px(159.),y:footer.y-px(306.),w:px(318.),h:px(265.)};
     if !canvas.contains(pane)||pane.x+pane.w>=w*6/10 {return None;}
     let mut cells=Vec::new();
     for line in lines {
         let Some(rect)=xy(line).filter(|r|pane.contains(*r)) else {continue};
-        let Some(name)=animori_market::exact_unique_label(&line.text) else {continue};
+        let Some(name)=animori_market::reward_name(&line.text) else {continue};
         if cells.iter().any(|c:&Cell|c.rect==rect) {continue;}
         cells.push(Cell{name:Some(name.to_owned()),rect,confidence:1.});
     }
     let found=cells.iter().filter_map(|c|c.name.clone()).collect();
-    Some(Ritual{found,cells,placement:Some(pane),corroborated:true})
+    Some(Ritual{prize:None,families:vec![],found,cells,placement:Some(pane),corroborated:tribute.is_some()})
 }
 
 #[test]
@@ -78,10 +80,10 @@ fn visible_names_are_exact_and_restricted_to_the_confirmed_panel(){
         line("Offer Tribute to the King",270,431),
         line("Ming's Heart",172,155),line("Aurseize",276,225),
         line("Grip of Winter",655,182),line("Gold Ring",179,271),
-        line("Ming's Hearts",167,330),
+        line("Ming's Hearts",167,330),line("Omen of Greater Exaltation",170,310),line("Divine Orb",200,275),
     ];
     let b=detect(&lines,960,540,(0,0)).unwrap();
-    assert_eq!(b.found, vec!["Ming's Heart","Aurseize"]);
+    assert_eq!(b.found, vec!["Ming's Heart","Aurseize","Omen of Greater Exaltation","Divine Orb"]);
     assert!(detect(&lines[2..],960,540,(0,0)).is_none());
     assert!(detect(&lines[..2],960,540,(0,0)).is_none());
     assert!(detect(&lines[..3],960,540,(0,0)).unwrap().found.is_empty());

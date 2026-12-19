@@ -11,20 +11,47 @@ use std::{
     sync::LazyLock,
 };
 mod unique_stats;
+mod unique_proof;
 mod catalog_shape;
+mod resistance;
 
-const TOTAL: &str = "pseudo.pseudo_total_elemental_resistance";
+pub const TOTAL: &str = "pseudo.pseudo_total_elemental_resistance";
 const FLAT: &str = "sum.elemental_attacks";
 const WEAPON_FLAT: &str = "sum.elemental_local";
-const ATTACK_IDS: [&str; 3] = [
+const ATTACK_IDS: &[&str] = &[
     "explicit.stat_1573130764",
     "explicit.stat_4067062424",
     "explicit.stat_1754445556",
+    "implicit.stat_1573130764",
+    "implicit.stat_1754445556",
+    "fractured.stat_1754445556",
+    "fractured.stat_4067062424",
+    "fractured.stat_1573130764",
+    "rune.stat_1573130764",
+    "desecrated.stat_1754445556",
+    "desecrated.stat_1573130764",
+    "desecrated.stat_4067062424",
 ];
-const WEAPON_IDS: [&str; 3] = [
+pub fn attack_component(id:&str)->bool {ATTACK_IDS.contains(&id)}
+const WEAPON_IDS: &[&str] = &[
     "explicit.stat_709508406",
     "explicit.stat_1037193709",
     "explicit.stat_3336890334",
+    "fractured.stat_1037193709",
+    "fractured.stat_3336890334",
+    "fractured.stat_709508406",
+    "crafted.stat_1037193709",
+    "crafted.stat_709508406",
+    "crafted.stat_3336890334",
+    "enchant.stat_3336890334",
+    "enchant.stat_1037193709",
+    "enchant.stat_709508406",
+    "rune.stat_3336890334",
+    "rune.stat_1037193709",
+    "rune.stat_709508406",
+    "desecrated.stat_3336890334",
+    "desecrated.stat_709508406",
+    "desecrated.stat_1037193709",
 ];
 const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -80,7 +107,8 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
         c.types.insert(line.to_lowercase(), line.clone());
         c.bases.push((format!(" {} ", line.to_lowercase()), line));
     }
-    c.named_bases.extend(pairs);
+    c.named_bases.extend(pairs.into_iter().filter(|s|
+        s.split_once('\u{1f}').is_some_and(|(n,b)|n!="INCOMPLETE" && !n.is_empty() && !b.is_empty())));
     for (id,key,plain,fixed,slots,multi) in rows {
         if !fixed.is_empty() || !multi.is_empty() {c.data.push((id.clone(),fixed,slots,multi));}
         c.scope_ids.entry(if plain.is_empty(){key.clone()}else{plain}).or_default().insert(id.clone());
@@ -100,10 +128,47 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
 });
 
 /// Exact public identifier, with no nearest-name or base-only fallback.
+pub fn exact_reward_key(code:[u8;8])->Option<&'static str>{
+    static LOOKUP:LazyLock<HashMap<[u8;8],Option<&'static str>>>=LazyLock::new(||{
+        let mut out=HashMap::<[u8;8],Option<&'static str>>::new();
+        for s in CATALOG.types.values().map(String::as_str).chain(CATALOG.named_bases.iter().filter_map(|s|s.split_once('\u{1f}').map(|v|v.0))){
+            if s.is_empty()||s=="INCOMPLETE"{continue}
+            let code=ring::digest::digest(&ring::digest::SHA256,s.as_bytes()).as_ref()[..8].try_into().unwrap();
+            out.entry(code).and_modify(|v|if *v!=Some(s){*v=None}).or_insert(Some(s));
+        }
+        out
+    });
+    LOOKUP.get(&code).copied().flatten()
+}
+/// Within the geometric bounds of a Remnant only.
+pub fn expedition_name(text:&str)->Option<&'static str>{
+    reward_name(text).or_else(|| CATALOG.types.get(&text.trim().to_lowercase()).map(String::as_str))
+}
+pub fn reward_name(text:&str)->Option<&'static str>{
+    let raw=text.trim();
+    if let Some(name)=exact_unique_label(raw){return Some(name)}
+    let name=CATALOG.types.get(&raw.to_lowercase())?.as_str();
+    (name.starts_with("Omen of ")||name.ends_with(" Orb")||name.starts_with("Orb of ")||
+        matches!(name,"Mirror of Kalandra"|"Chaos Shard"|"Exalted Shard"|"Regal Shard"|"Scroll of Wisdom"|"Vaal Shard"|"Artificer's Shard"|"Armourer's Scrap"|"Blacksmith's Whetstone"|"Arcanist's Etcher"|"Gemcutter's Prism"|"Glassblower's Bauble"|"Adaptive Alloy"|"Ancient Collarbone")).then_some(name)
+}
 pub fn exact_unique_label(text:&str)->Option<&'static str>{
     static NAMES:LazyLock<HashSet<&'static str>>=LazyLock::new(|| CATALOG.named_bases.iter()
         .filter_map(|s|s.split_once('\x1f').map(|v|v.0)).filter(|s|*s!="INCOMPLETE").collect());
     NAMES.get(text.trim()).copied()
+}
+/// An icon or a single row in the current economy must never decide between
+/// multiple possible ordinary bases of the same named unique.
+pub fn ordinary_unique_base(name:&str)->Option<&'static str>{
+    static BASES:LazyLock<HashMap<&'static str,Option<&'static str>>>=LazyLock::new(||{
+        let mut out=HashMap::new();
+        for s in &CATALOG.named_bases {
+            let Some((n,b))=s.split_once('\u{1f}')else{continue};
+            if ["Runeforged ","Runemastered ","Replica "].iter().any(|p|b.starts_with(p)){continue}
+            out.entry(n).and_modify(|prev|*prev=None).or_insert(Some(b));
+        }
+        out
+    });
+    BASES.get(name).copied().flatten()
 }
 pub fn unique_names_for_base(base: &str) -> Vec<&'static str> {
     let mut names: Vec<_> = CATALOG.named_bases.iter().filter_map(|entry| {
@@ -599,8 +664,11 @@ fn read_mods_with_item<'a>(
     let mut unknown_header = false;
     let mut incomplete = 0_u8;
     let mut aggregate_ids = HashMap::<String, u8>::new();
+    let lines:Vec<_>=lines.into_iter().collect();
+    let gear_res=(!suppress_partial_unique_pseudos && category.is_some_and(|c|c.starts_with("accessory.")||c.starts_with("armour.")||c.starts_with("weapon.")))
+        .then(||resistance::sum(&lines));
     let joined=catalog_shape::join(lines);
-    for raw in &joined {
+    for (line_index,raw) in joined.iter().enumerate() {
         let raw = raw.trim();
         if raw.starts_with("----") {
             in_requires = false;
@@ -650,7 +718,8 @@ fn read_mods_with_item<'a>(
             let visible = RANGE.replace_all(&advanced, "$1");
             let mask = normalize(&NUMBER.replace_all(&visible, "#"));
             if CATALOG.ids.contains_key(&trade_key(&format!("{kind}|{mask}"))) ||
-                CATALOG.ids.contains_key(&trade_key(&format!("{kind}|{}",normalize(&visible)))) {
+                CATALOG.ids.contains_key(&trade_key(&format!("{kind}|{}",normalize(&visible)))) ||
+                matches!(catalog_shape::literal(kind,&mask,&visible,identity),Ok(Some(_))) {
                 return false;
             }
             !identity.is_some_and(|(name, base)| {
@@ -666,9 +735,10 @@ fn read_mods_with_item<'a>(
                 in_requires = true;
                 continue;
             }
-            if prop == "Sockets" && !val.is_empty() && val.split_whitespace().all(|slot|slot == "S") {
-                let n = val.split_whitespace().count();
-                if (1..=6).contains(&n) && !out.iter().any(|m:&PriceMod|m.id=="equipment_filters.rune_sockets") {
+            let socket_list = val.strip_suffix(" (augmented)").unwrap_or(val).trim();
+            if prop == "Sockets" && !socket_list.is_empty() && socket_list.split_whitespace().all(|slot|slot == "S") {
+                let n = socket_list.split_whitespace().count();
+                if (1..=6).contains(&n) {
                     out.push(PriceMod::new("equipment_filters.rune_sockets", "Rune sockets", Some(n as f64), n>=3, Some(raw)));
                 }
                 continue;
@@ -789,7 +859,7 @@ fn read_mods_with_item<'a>(
                 .or_else(|| (key != normalized).then(|| unique_stats::exact(name, base, kind, &normalized, &clean)).flatten())
         });
         let resolution = verified.map_or_else(|| {
-            if let Some((id,rolls))=catalog_shape::literal(kind,key,&clean)? {
+            if let Some((id,rolls))=catalog_shape::literal(kind,key,&clean,identity)? {
                 return Ok((Some(id),Some(rolls)));
             }
             if category==Some("jewel") && key=="recover #% of maximum mana on kill" {
@@ -798,7 +868,9 @@ fn read_mods_with_item<'a>(
                 if jewel.is_some_and(|id|id.ends_with(".stat_1604736568")) {return Ok((jewel,None));}
                 return Err(BlockReason::UnverifiedScope);
             }
-            ventor_spirit.map_or_else(||stat_id(kind,key,category),|id|Ok(Some(id))).map(|id| (id, None))
+            let checked=identity.and_then(|pair|unique_proof::exact(pair,kind,key)
+                .or_else(||unique_proof::legacy_keystone(pair,kind,key,&joined,line_index)));
+            checked.or(ventor_spirit).map_or_else(||stat_id(kind,key,category),|id|Ok(Some(id))).map(|id| (id, None))
         }, |proof| proof.map(|m| (Some(m.id), m.rolls)));
         let (id, proved_rolls) = match resolution {
             Ok((Some(id), rolls))=>(id, rolls),
@@ -916,6 +988,12 @@ fn read_mods_with_item<'a>(
         (FLAT, ATTACK_IDS, "Total elemental damage to attacks"),
         (WEAPON_FLAT, WEAPON_IDS, "Total elemental weapon damage"),
     ] {
+        // Refuse an aggregate when a repeated input ID would itself be
+        // rejected below. A genuine implicit and explicit have distinct IDs.
+        let mut unique = HashSet::new();
+        if out.iter().filter(|m|keys.contains(&m.id.as_str())).any(|m|!unique.insert(m.id.as_str())) {
+            continue;
+        }
         let sum = out
             .iter()
             .filter(|m| keys.contains(&m.id.as_str()))
@@ -927,6 +1005,7 @@ fn read_mods_with_item<'a>(
     }
     // A known direct component was not proved. Do not show the remaining
     // subtotal as if it represented the complete selected item's attributes.
+    if let Some(aggregate)=gear_res {res=aggregate;}
     if incomplete & MAY_AFFECT_RESISTS != 0 { res = [0.; 4]; }
     if incomplete & MAY_AFFECT_ATTRIBUTES != 0 { attr = [0.; 3]; }
     if incomplete & (MAY_AFFECT_ATTRIBUTES | MAY_AFFECT_LIFE) != 0 { life = 0.; }
@@ -1052,6 +1131,11 @@ fn read_mods_with_item<'a>(
             ),
         )
     }
+    // Advanced copies can print both the socket list and its numeric
+    // property. Equivalent statements agree. A conflict remains blocked.
+    let mut socket_counts = HashSet::new();
+    out.retain(|m| m.id != "equipment_filters.rune_sockets"
+        || socket_counts.insert(m.roll.map(f64::to_bits)));
     // A repeated stat ID is not necessarily the first displayed roll.
     // There is no verified aggregate rule here. Keep the clipboard text
     // for display in the desktop; don't send an arbitrary occurrence.
@@ -1604,7 +1688,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            3
+            ATTACK_IDS.len()
         );
         assert_eq!(env["query"]["stats"][1]["value"]["min"], 37);
         let url = link("Conquerors of Wraeclast", &env).unwrap();
@@ -2220,5 +2304,29 @@ mod native_affinity {
         for bad in [json!({"id":"explicit.stat_2541588780","value":{"option":7}}),json!({"id":"explicit.stat_2541588780|9999"})]{
             assert!(link("Standard",&json!({"query":{"stats":[{"type":"and","filters":[bad]}]}})).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod selected_roll_checks {
+    use super::*;
+    fn rolls(text: &str, id: &str) -> Vec<f64> {
+        let item = parse(&format!("Item Class: Rings\nRarity: Rare\nAsh Coil\nGold Ring\n--------\nItem Level: 84\n--------\n{text}")).unwrap();
+        item.mods.into_iter().filter(|m| m.id==id).filter_map(|m|m.roll).collect()
+    }
+    #[test]
+    fn flat_sum_needs_unambiguous_ids() {
+        let lightning = "Adds 2 to 18 Lightning Damage to Attacks";
+        let both = format!("{lightning}\nAdds 10 to 20 Cold Damage to Attacks");
+        assert_eq!(rolls(&both, FLAT), [25.]);
+        assert!(rolls(&format!("{both}\n{both}"), FLAT).is_empty());
+        assert_eq!(rolls(&format!("{lightning} (implicit)\n--------\n{both}"), FLAT), [35.]);
+    }
+    #[test]
+    fn socket_lines_agree_or_are_not_used() {
+        let key = "equipment_filters.rune_sockets";
+        assert_eq!(rolls("Sockets: S S\nRune Sockets: 2",key), [2.]);
+        assert_eq!(rolls("Rune Sockets: 4\nSockets: S S S S (augmented)",key), [4.]);
+        assert!(rolls("Rune Sockets: 4\nSockets: S S",key).is_empty());
     }
 }

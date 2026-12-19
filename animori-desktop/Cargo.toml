@@ -7,8 +7,10 @@ default-run = "animori-desktop"
 
 [features]
 distribution-fixture = []
+review-search = []
 
 [dependencies]
+webview2-com = "=0.39.1"
 animori-filter = { path = "../animori-filter" }
 anyhow = "1"
 regex = "1"

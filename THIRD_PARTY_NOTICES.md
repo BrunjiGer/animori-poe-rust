@@ -546,10 +546,110 @@ licenses or rights of the code and assets listed above.
 
 ## Animori Poe native Rust source preview
 
-This public source-only configuration contains no listed game art, fonts, extracted catalogue, trained game-recognition model, game screenshots, live trade fixtures, or upstream dependency binaries. The package/legacy attribution above is retained to distinguish the code ancestry from material distributed only in other programs. The Price Check changes were implemented independently after reviewing Kvan7/Exiled-Exchange-2 v1.0.101, upstream MIT copyright 2020 Alexander Drozdov; no source files, dependency/runtime assets or databases were copied from it.
+The earlier source-only configuration contains no listed game art, fonts, extracted catalogue, trained game-recognition model, game screenshots, live trade fixtures, or upstream dependency binaries. The package/legacy attribution above is retained to distinguish the code ancestry from material distributed only in other programs. The Price Check changes were implemented independently after reviewing Kvan7/Exiled-Exchange-2 v1.0.101, upstream MIT copyright 2020 Alexander Drozdov; no source files, dependency/runtime assets or databases were copied from it.
 
 ## Public preview 50
 
 [Sidekick-Poe/Sidekick v2026.12.6](https://github.com/Sidekick-Poe/Sidekick/tree/v2026.12.6/src) (MIT, copyright 2020 Dominique Alexandre) served as a feature and workflow reference. The new price controls, modifier rules, Waystone warnings, saved searches and manual Wealth Tracker use an independent Rust implementation. No Sidekick code, artwork, executable or data files are included.
 
 The lookup files in this preview are functional metadata for public PoE 2 Trade identifiers and poe.ninja categories. They contain type names, unique name/base relationships, category keys, modifier identifiers, hashes of normalized captions and numeric matching information. They contain no item artwork, private recognition data, account inventory, seller listings or official service credentials. Game terms and data remain the property of their respective owners. The optional Sound Pack has a separate distribution and notice.
+
+## Public preview 51
+
+This software is not affiliated with or endorsed by Grinding Gear Games. All game identifiers remain the property of their respective owners.
+
+The original project is [saxe78/poe2pricer](https://github.com/saxe78/poe2pricer), MIT, copyright 2026 saxe78. The fixed stash tab coordinates and identifiers (13 layouts, 531 slots with half-pixel centers) were adapted from the public data/ui/stash-tabs.json layout. Its upstream detector documents unit pricing only. The digit reader, grouping, local snapshot changes and reward signature matcher here are independent implementations. The optional review-search build uses a numerical lookup table calculated against public reference items in that project's catalog. A row has dimensions, a truncated SHA-256 public name key or an abstention marker, and 512 projection signs. This build contains no item PNGs, game screenshots or private recognition folder. The public numerical index was reproduced from the upstream public catalogue. Additional matching keys use projection signs, footprint dimensions, hue and contrast statistics. These are computed comparisons and contain no source images. Game art and identifiers remain the property of their respective owners.
+
+The technical reference for the full item-check pipeline was [Sidekick v2026.12.6](https://github.com/Sidekick-Poe/Sidekick/tree/v2026.12.6/src), MIT, copyright 2020 Dominique Alexandre. [Exiled Exchange 2](https://github.com/Kvan7/Exiled-Exchange-2), MIT, copyright 2020 Alexander Drozdov, was also consulted. No third-party application binaries, art, credentials or copied Sidekick or EE2 code are required. The UX reference was [PoE Overlay II](https://www.poeoverlay.com/changelog/poe-overlay-ii/0.21.0). Route identifiers were cross-checked with [Gnejs PoE Tools](https://poe.gnejs.app/poe2/expedition/rumours) and [PoE2 MultiTool](https://poe2mt.com/app/expedition/rumours). Priority choices are local heuristics. No third-party ratings sheet is included.
+
+Filter exports and MP3s are distributed separately from the Windows application. This build has no filter publishing or synchronization client.
+
+### poe2pricer license
+
+```
+MIT License
+
+Copyright (c) 2026 saxe78
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+The legacy layouts in earlier-tabs.json use the same MIT-licensed slot data from saxe78/poe2pricer at 480d08c2ac4588e71d2f97254861a9141f5b4a68 (data/ui/stash-tabs.json). They contain no reference images.
+
+Socketable panel positions and glow criteria were checked against MIT-licensed saxe78/poe2pricer v1.6.0, data/ui/stash-tabs.json and src/Poe2Pricer.Core/{StashTab,Tuning}.cs. No template image or game asset is supplied by this change.
+
+## WebView2 for official Trade
+
+Rust bindings and macros from https://github.com/wravery/webview2-rs (webview2-com 0.39.1, webview2-com-sys 0.39.1, webview2-com-macros 0.8.1).
+
+```
+MIT License
+
+Copyright (c) 2021 Bill Avery
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+Microsoft WebView2 Loader. The application uses the installed WebView2 Runtime.
+
+```
+Copyright (C) Microsoft Corporation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * The name of Microsoft Corporation, or the names of its contributors
+may not be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

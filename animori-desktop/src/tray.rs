@@ -20,12 +20,13 @@ pub const EXIT: u32 = 20_103;
 pub const SETTINGS: u32 = 20_104;
 pub const SOUND_PACK: u32 = 20_105;
 const STYLE_DATA: usize = 0xa710_0000;
+pub const RUMOURS:u32=20_109;
 pub const LAST_PRICE: u32 = 20_106;
 pub const TOOLS:u32=20_107;
 pub const WEALTH:u32=20_108;
-const ITEMS: [(u32, &str); 8] = [
+const ITEMS: &[(u32, &str)] = &[
     (SHOW, "Loot Ledger"),
-    (LAST_PRICE, "Last Price Check"),
+    (RUMOURS, "Island Rumours"),
     (TOOLS, "Item tools"),
     (WEALTH, "Wealth Tracker"),
     (JOURNAL, "Farm Journal"),
@@ -125,9 +126,7 @@ impl Tray {
         let Some(menu) = menu else {
             return 0;
         };
-        if !have_price {
-            EnableMenuItem(menu, LAST_PRICE, MF_BYCOMMAND | MF_GRAYED);
-        }
+        let _=have_price;
         SetForegroundWindow(owner);
         let choice = TrackPopupMenu(
             menu,
@@ -324,7 +323,7 @@ pub unsafe fn prove(root: HWND, path: &std::path::Path) -> anyhow::Result<()> {
         let menu = make_menu(themed).context("Native menu allocation")?;
         let status = (|| -> anyhow::Result<()> {
             ensure!(GetMenuItemCount(menu) == ITEMS.len() as i32);
-            for (id, label) in ITEMS {
+            for &(id, label) in ITEMS {
                 let mut chars = [0u16; 96];
                 let mut info = MENUITEMINFOW {
                     cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
@@ -362,7 +361,7 @@ pub unsafe fn prove(root: HWND, path: &std::path::Path) -> anyhow::Result<()> {
         DestroyMenu(menu);
         status?;
     }
-    let (w, h) = (510, 360);
+    let (w, h) = (510, 79 + ITEMS.len() as i32 * 37);
     let dc = CreateCompatibleDC(null_mut());
     ensure!(!dc.is_null());
     let mut info: BITMAPINFO = std::mem::zeroed();

@@ -300,6 +300,7 @@ pub fn current_board(open: &Path, closed: &Path) -> Result<(), String> {
         {
             return Err("The original reward reference no longer recognizes its Omen.".into());
         }
+        println!("Recognized: {:?}, unknown cells: {}",board.found,board.cells.iter().filter(|c|c.name.is_none()).count());
         println!(
             "Favours at {scale:.2}x: {} named rewards, all within {pane:?}.",
             board.found.len()

@@ -214,7 +214,7 @@ fn compare(r: &Template, g: &[f32; N], e: &[f32; N], h: &[[f32; 3]; N]) -> f64 {
     };
     (0.70 * gray.value() + 0.30 * edge.value() - penalty) as f64
 }
-fn occupied(s: &Shot, r: Rect) -> bool {
+pub(crate) fn occupied(s: &Shot, r: Rect) -> bool {
     let (mut n, mut ground, mut bright) = (0, 0, 0);
     let x = (r.x + r.w / 10).max(0);
     let y = (r.y + r.h / 10).max(0);
