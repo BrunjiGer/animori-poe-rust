@@ -62,9 +62,10 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         #[cfg(windows)]
         Some("--official-trade-window" | "--trade-smoke" | "--query-stdin" | "--review-item") => Err("Manual price checking is disabled.".into()),
-        Some("--review-rumours") if args.len()==3=>{
+        Some("--review-rumours") if (3..=34).contains(&args.len())=>{
             let a=std::path::PathBuf::from(&args[1]);let o=std::path::PathBuf::from(&args[2]);
-            visible_probe::isolated(move|| win::review_rumours(&a,&o))
+            let more=args[3..].iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+            visible_probe::isolated(move|| win::review_rumours(&a,&o,&more))
         },
         Some("--selftest") => selftest(),
         Some("--release-channel-health") if args.len()==2 => (|| -> Result<(),String>{

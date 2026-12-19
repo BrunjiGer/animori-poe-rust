@@ -12,6 +12,194 @@ const STEP: i32 = 62;
 const MAX: usize = 6;
 static PAINTS: AtomicUsize = AtomicUsize::new(0);
 thread_local! {static PANEL:RefCell<Option<Panel>>=const{RefCell::new(None)};}
+thread_local! {
+    static SESSION: RefCell<crate::voyage::session::Session> = RefCell::new(Default::default());
+    static PAGES: Cell<Pages> = Cell::new(Pages::default());
+}
+
+// Only physical Page Up / Page Down presses can create a ticket. A debounce
+// may drop tickets but cannot mint another one. No cursor/wheel/idle scans.
+#[derive(Default, Clone, Copy)]
+struct Pages {
+    owner: isize,
+    until: Option<Instant>,
+    due: Option<Instant>,
+}
+impl Pages {
+    fn for_page(owner: isize, added: Option<usize>, now: Instant) -> Self {
+        if owner == 0 || added.is_none() {
+            return Self::default();
+        }
+        Self::arm(owner, now)
+    }
+    fn arm(owner: isize, now: Instant) -> Self {
+        Self {
+            owner,
+            until: Some(now + Duration::from_secs(45)),
+            due: None,
+        }
+    }
+    fn valid(&self, game: isize, now: Instant) -> bool {
+        game != 0 && game == self.owner && self.until.is_some_and(|end| now < end)
+    }
+    fn key(&mut self, foreground: isize, vk: u16, flags: isize, repeated: bool, now: Instant) {
+        if !self.valid(foreground, now) {
+            *self = Self::default();
+        } else if flags == 0 && matches!(vk, VK_PRIOR | VK_NEXT) {
+            if !repeated {
+                self.due = Some(now + Duration::from_millis(185));
+            }
+        } else {
+            *self = Self::default();
+        }
+    }
+    fn take(&mut self, foreground: isize, now: Instant) -> bool {
+        if !self.valid(foreground, now) {
+            *self = Self::default();
+            return false;
+        }
+        if let Some(due) = self.due
+            && now >= due
+        {
+            *self = Self::default();
+            return now.duration_since(due) < Duration::from_millis(450);
+        }
+        false
+    }
+}
+pub(super) fn pause() {
+    PAGES.set(Pages::default());
+}
+pub(super) unsafe fn physical_key(vk: u16, flags: isize, repeated: bool) {
+    let mut gate = PAGES.get();
+    if gate.owner == 0 {
+        return;
+    }
+    let foreground = GetForegroundWindow() as isize;
+    if vk == VK_ESCAPE
+        && flags == 0
+        && !repeated
+        && gate.valid(foreground, Instant::now())
+        && let Some(h) = popup()
+    {
+        // Close our popup only. The key itself still belongs to the game.
+        PostMessageW(h, WM_CLOSE, 0, 0);
+    }
+    gate.key(foreground, vk, flags, repeated, Instant::now());
+    PAGES.set(gate);
+}
+fn popup() -> Option<HWND> {
+    PANEL.with(|p| p.try_borrow().ok()?.as_ref().map(|a| a.h))
+}
+pub(super) unsafe fn tick(root: HWND) -> Option<HWND> {
+    let mut gate = PAGES.get();
+    let game = GetForegroundWindow();
+    if !popup().is_some_and(|h| IsWindowVisible(h) != 0 && IsIconic(h) == 0) {
+        gate = Pages::default();
+    }
+    let fire = gate.take(game as isize, Instant::now());
+    PAGES.set(gate);
+    if gate.owner == 0 {
+        KillTimer(root, RUMOUR_PAGE_TIMER);
+        if let Some(h) = popup() {
+            InvalidateRect(h, null(), 1);
+        }
+    }
+    fire.then_some(game)
+}
+
+pub(super) unsafe fn league_changed() {
+    pause();
+    if let Some(h) = popup() {
+        SendMessageW(h, WM_CLOSE, 0, 0);
+    }
+    SESSION.with(|s| s.borrow_mut().clear());
+}
+
+pub(super) unsafe fn busy_editing() -> bool {
+    PANEL.with(|p| {
+        if let Ok(mut borrow) = p.try_borrow_mut()
+            && let Some(a) = borrow.as_mut()
+            && a.editing
+        {
+            a.notice = "Finish or cancel binding before scanning.".into();
+            InvalidateRect(a.h, null(), 1);
+            return true;
+        }
+        false
+    })
+}
+
+// GDI reads the game rectangle. Exclude this topmost panel so the previous
+// results cannot be read back as a new page. Never activate it over PoE.
+pub(super) unsafe fn without_panel<T>(read: impl FnOnce() -> T) -> T {
+    let old = popup().filter(|&h| IsWindowVisible(h) != 0 && IsIconic(h) == 0);
+    if let Some(h) = old {
+        SetWindowPos(
+            h,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+        );
+    }
+    let result = read();
+    if let Some(h) = old {
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+    }
+    result
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    #[test]
+    fn no_passive_capture_no_repeat_no_stale_or_cross_window_reads() {
+        let t = Instant::now();
+        let after = |ms| t + Duration::from_millis(ms);
+        assert_eq!(Pages::for_page(7, None, t).owner, 0);
+        assert_eq!(Pages::for_page(0, Some(3), t).owner, 0);
+        assert_eq!(Pages::for_page(7, Some(0), t).owner, 7);
+        let mut gate = Pages::default();
+        gate.key(7, VK_NEXT, 0, false, t);
+        assert!(!gate.take(7, after(250)));
+        gate = Pages::arm(7, t);
+        for i in 0..100 {
+            assert!(!gate.take(7, after(i * 50)));
+        }
+        gate.key(7, VK_NEXT, 0, false, after(5000));
+        gate.key(7, VK_NEXT, 0, true, after(5110));
+        assert!(gate.take(7, after(5190)));
+        assert!(!gate.take(7, after(5290)));
+        gate = Pages::arm(7, t);
+        gate.key(7, VK_PRIOR, 0, false, t);
+        gate.key(7, VK_NEXT, 0, false, after(90));
+        assert!(!gate.take(7, after(200)));
+        assert!(gate.take(7, after(300)));
+        assert!(!gate.take(7, after(310)));
+        for (key, flags) in [
+            (VK_ESCAPE, 0),
+            (VK_TAB, 0),
+            (VK_PRIOR, 1),
+            (VK_NEXT, 2),
+            (VK_NEXT, 4),
+        ] {
+            let mut g = Pages::arm(7, t);
+            g.key(7, VK_NEXT, 0, false, t);
+            g.key(7, key, flags, false, after(20));
+            assert!(!g.take(7, after(250)));
+        }
+        for (hw, when) in [(0, 250), (8, 250), (7, 1000), (7, 45001)] {
+            let mut g = Pages::arm(7, t);
+            g.key(7, VK_PRIOR, 0, false, t);
+            assert!(!g.take(hw, after(when)));
+            assert!(!g.take(7, after(when + 1)));
+        }
+    }
+}
+
 struct Panel {
     h: HWND,
     root: PathBuf,
@@ -21,7 +209,7 @@ struct Panel {
     browsing: bool,
     goal: usize,
     offset: usize,
-    selected: Option<usize>,
+    added: Option<usize>,
     editing: bool,
     point: HWND,
     saga: HWND,
@@ -148,18 +336,24 @@ impl Panel {
         fill(0, 0, WIDTH, 640, INK);
         fill(0, 0, WIDTH, 4, RED);
         fill(0, 4, 9, 37, RED);
-        text(17, 9, 180, 20, 900, PAPER, "RUMOURS");
+        text(17, 9, 137, 20, 900, PAPER, "RUMOURS");
+        let count = self.rows().len();
+        let total = if self.browsing {
+            format!("{count} SAVED")
+        } else {
+            format!("{count} SEEN")
+        };
         text(
-            179,
+            145,
             12,
-            87,
+            118,
             12,
             700,
             0xcbb6a5,
-            if KEY_RUMOUR.load(Ordering::Relaxed) == R_KEY {
-                "ALT + R"
+            &if count > MAX {
+                format!("{total}   /   SCROLL")
             } else {
-                "ISLANDS"
+                total
             },
         );
         fill(266, 10, 84, 26, RED);
@@ -170,19 +364,19 @@ impl Panel {
             13,
             700,
             PAPER,
-            if self.browsing {
-                "On screen"
-            } else {
-                "History"
-            },
+            if self.browsing { "Session" } else { "History" },
         );
         text(361, 9, 21, 19, 700, PAPER, "×");
+        let draft = !self.browsing && self.live.as_ref().is_some_and(|c| c.scope.is_none());
+        if draft && !self.editing {
+            text(319, 47, 60, 13, 700, 0xf0bb6d, "Reset");
+        }
         let point = self
             .live
             .as_ref()
             .and_then(|c| c.scope.as_ref())
             .map(|v| format!("{} / {}", v.point, v.sagas))
-            .unwrap_or_else(|| "Set Atlas point".into());
+            .unwrap_or_else(|| "Bind session to point  ›".into());
         text(
             16,
             47,
@@ -195,7 +389,7 @@ impl Panel {
         text(
             146,
             47,
-            226,
+            if draft { 158 } else { 226 },
             13,
             500,
             PAPER,
@@ -219,9 +413,6 @@ impl Panel {
             fill(12, y, 362, 56, col);
             fill(14, y + 2, 358, 52, if held { 0x39312f } else { 0x262126 });
             fill(12, y, 5, 56, col);
-            if self.selected == Some(i) && self.editing {
-                fill(17, y, 355, 3, PAPER);
-            }
             text(26, y + 5, 224, 16, 700, PAPER, name);
             text(266, y + 6, 100, 13, 700, col, rank);
             let desc = if self.browsing {
@@ -276,8 +467,20 @@ impl Panel {
             text(16, y + 57, 120, 14, 600, PAPER, "Cancel");
             y += 84;
         }
-        let note = if !self.notice.is_empty() {
+        let note = if self.editing && self.notice.is_empty() {
+            "Choose a point and the active Saga set.".into()
+        } else if !self.notice.is_empty() {
             self.notice.clone()
+        } else if draft && PAGES.get().owner != 0 {
+            format!(
+                "+{} new   /   PgUp or PgDn scans once   /   Click = owned",
+                self.added.unwrap_or(0)
+            )
+        } else if draft && self.added.is_some() && self.offset == 0 {
+            format!(
+                "+{} new   /   Session only   /   Click to mark owned",
+                self.added.unwrap_or(0)
+            )
         } else if rows.len() > MAX {
             format!(
                 "{}–{} / {}    Scroll for more",
@@ -302,9 +505,9 @@ impl Panel {
         )
         .map_err(|_| "Choose the point and active Saga set.")?;
         let c = self.live.as_mut().ok_or("No current scan.")?;
-        c.attach(&self.root, sc, self.selected)
+        c.attach(&self.root, sc, None)
             .map_err(|_| "Could not save. Check the notebook.")?;
-        self.selected = None;
+        SESSION.with(|s| s.borrow_mut().clear());
         self.editing = false;
         self.notice = "Saved to this point.".into();
         self.refresh().map_err(|_| "Saved. Reopen history.".into())
@@ -314,9 +517,16 @@ impl Panel {
             return Ok(());
         };
         if !self.browsing && self.live.as_ref().is_some_and(|c| c.scope.is_none()) {
-            self.selected = Some(i);
-            self.editing = true;
-            self.notice = "Confirm once for this scan. No automatic merge.".into();
+            let name = self.live.as_ref().unwrap().clue(i, 0).0;
+            let chart = SESSION
+                .with(|s| s.borrow_mut().mark(&self.league, i, name))
+                .ok_or("Session changed. Reopen Rumours.")?;
+            self.notice = if chart.held(i) == Some(true) {
+                "Owned in this session. Bind to keep.".into()
+            } else {
+                "Seen only. Bind to keep.".into()
+            };
+            self.live = Some(chart);
             return Ok(());
         }
         let c = if self.browsing {
@@ -350,7 +560,6 @@ impl Panel {
                     return self.attach();
                 }
                 self.editing = false;
-                self.selected = None;
             }
             return Ok(());
         }
@@ -364,7 +573,16 @@ impl Panel {
             if x < 140 {
                 self.goal = (self.goal + 1) % GOALS.len();
             } else if !self.browsing && self.live.as_ref().is_some_and(|c| c.scope.is_none()) {
-                self.editing = true;
+                if x >= 307 {
+                    SESSION.with(|s| s.borrow_mut().clear());
+                    self.live = None;
+                    self.added = None;
+                    self.offset = 0;
+                    self.focus = 0;
+                    self.notice = "Session cleared. Saved points unchanged.".into();
+                } else {
+                    self.editing = true;
+                }
             }
         } else if y >= TOP && y < self.bottom() - 6 {
             let j = ((y - TOP) / STEP) as usize;
@@ -376,6 +594,7 @@ impl Panel {
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if m == WM_CLOSE || m == WM_KEYDOWN && wp == VK_ESCAPE as usize {
+        pause();
         DestroyWindow(h);
         PANEL.with(|p| {
             if let Ok(mut v) = p.try_borrow_mut() {
@@ -385,9 +604,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         return 0;
     }
     if m == WM_MOUSEACTIVATE {
+        pause();
         return MA_ACTIVATE as isize;
     }
     if m == WM_LBUTTONDOWN {
+        pause();
         SetCapture(h);
         return 0;
     }
@@ -463,8 +684,83 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
     }
     DefWindowProcW(h, m, wp, lp)
 }
-pub(super) unsafe fn open(root: &Path, league: &str, live: Option<Chart>) -> Result<(), String> {
+pub(super) unsafe fn open(root: &Path, league: &str) -> Result<(), String> {
+    pause();
     if resume_pending() {
+        return Ok(());
+    }
+    present(root, league, false, None)
+}
+
+// A scan never activates a window or applies the previous point silently.
+pub(super) unsafe fn scanned(
+    root: &Path,
+    league: &str,
+    frame: Option<Chart>,
+    game: HWND,
+) -> Result<(), String> {
+    pause();
+    if busy_editing() {
+        return Ok(());
+    }
+    let added = SESSION.with(|s| {
+        frame
+            .as_ref()
+            .and_then(|c| s.borrow_mut().observe(league, c))
+    });
+    present(root, league, true, added)?;
+    let gate = Pages::for_page(game as isize, added, Instant::now());
+    if gate.owner != 0
+        && GetForegroundWindow() == game
+        && !crate::visible_probe::is_private()
+        && SetTimer(hwnd(), RUMOUR_PAGE_TIMER, 65, None) != 0
+    {
+        PAGES.set(gate);
+        if let Some(h) = popup() {
+            InvalidateRect(h, null(), 1);
+        }
+    }
+    Ok(())
+}
+
+unsafe fn present(
+    root: &Path,
+    league: &str,
+    from_game: bool,
+    added: Option<usize>,
+) -> Result<(), String> {
+    let live = SESSION.with(|s| s.borrow_mut().snapshot(league));
+    // Keep the user's position while paging, and keep the index stable for
+    // exact repeats. Newly discovered names go to the front.
+    if from_game
+        && PANEL.with(|p| {
+            let mut v = p.borrow_mut();
+            let Some(a) = v.as_mut() else {
+                return false;
+            };
+            if a.league != league || a.root != root {
+                return false;
+            }
+            if a.browsing || added != Some(0) || a.live.as_ref().is_some_and(|c| c.scope.is_some())
+            {
+                a.offset = 0;
+                a.focus = 0;
+            }
+            a.browsing = false;
+            a.live = live.clone();
+            a.added = added;
+            a.notice = if added.is_none() {
+                "Menu unread. Session kept. Use the shortcut to retry.".into()
+            } else {
+                String::new()
+            };
+            a.layout();
+            if !crate::visible_probe::is_private() {
+                ShowWindow(a.h, SW_SHOWNOACTIVATE);
+            }
+            true
+        })
+    {
         return Ok(());
     }
     let (last, goal) = PANEL.with(|p| {
@@ -546,7 +842,7 @@ pub(super) unsafe fn open(root: &Path, league: &str, live: Option<Chart>) -> Res
         history: Vec::new(),
         goal,
         offset: 0,
-        selected: None,
+        added,
         editing: false,
         point: combo(true, &points),
         saga: combo(false, &notebook::choices()),
@@ -557,24 +853,215 @@ pub(super) unsafe fn open(root: &Path, league: &str, live: Option<Chart>) -> Res
     if a.refresh().is_err() {
         a.notice = "Unreadable history. Original file kept.".into()
     }
-    if a.live.is_none() && !a.history.is_empty() {
+    if from_game && added.is_none() {
+        a.notice = "Menu unread. Session kept. Use the shortcut to retry.".into();
+    } else if a.live.is_none() && !a.history.is_empty() {
         a.browsing = true;
         a.notice = "No new observations. Showing saved entries.".into();
     }
     a.layout();
     PANEL.with(|p| *p.borrow_mut() = Some(a));
     if !crate::visible_probe::is_private() {
-        ShowWindow(h, SW_SHOWNORMAL);
-        SetForegroundWindow(h);
+        if from_game {
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+        } else {
+            ShowWindow(h, SW_SHOWNORMAL);
+            SetForegroundWindow(h);
+        }
     }
     Ok(())
 }
-pub(super) unsafe fn review(input: &Path, out: &Path) -> Result<(), String> {
+// Runs only on the existing invisible review desktop. Decode stored frames,
+// never call capture_once, send input to a game or read a real desktop.
+unsafe fn review_pages(input: &Path, out: &Path, more: &[PathBuf]) -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let root = dir.path();
+    let league = "Fixture A";
+    let mut expected = std::collections::BTreeSet::new();
+    let mut same_window = None;
+    let mut last_valid = false;
+    let current = || PANEL.with(|p| p.borrow().as_ref().and_then(|a| a.live.clone()));
+    let click = |h, x: i32, y: i32| {
+        let k = PANEL.with(|p| p.borrow().as_ref().unwrap().k);
+        SendMessageW(
+            h,
+            WM_LBUTTONUP,
+            0,
+            ((x as f64 * k).round() as isize) | (((y as f64 * k).round() as isize) << 16),
+        );
+    };
+    let mut reads = 0;
+    for (n, path) in std::iter::once(input)
+        .chain(more.iter().map(|x| x.as_path()))
+        .enumerate()
+    {
+        let from_page = last_valid;
+        if from_page {
+            let now = Instant::now();
+            let mut gate = PAGES.get();
+            let key = if n % 2 == 1 { VK_NEXT } else { VK_PRIOR };
+            gate.key(7, key, 0, false, now);
+            gate.key(7, key, 0, true, now + Duration::from_millis(40));
+            if gate.take(7, now)
+                || !gate.take(7, now + Duration::from_millis(200))
+                || gate.take(7, now + Duration::from_millis(300))
+            {
+                return Err("Page key dispatch count".into());
+            }
+            PAGES.set(gate);
+        } else if PAGES.get().owner != 0 || key_command(1, b'R' as isize) != RUMOURS {
+            return Err("Manual retry not ready".into());
+        }
+        let before = expected.len();
+        let shot = without_panel(|| {
+            if popup().is_some_and(|h| IsWindowVisible(h) != 0) {
+                return Err("Covering the fixture".into());
+            }
+            reads += 1;
+            crate::scan::png(path)
+        })?;
+        let chart = match crate::scan::read(shot) {
+            Ok(crate::scan::Read::Chart(c)) => Some(c),
+            _ => None,
+        };
+        let visible = chart.as_ref().map_or(0, |c| c.visible);
+        if let Some(c) = &chart {
+            for i in 0..visible {
+                expected.insert(c.clue(i, 0).0.to_string());
+            }
+        }
+        let foreground = GetForegroundWindow();
+        scanned(root, league, chart, null_mut())?;
+        let h = popup().ok_or("No window after scan")?;
+        if GetForegroundWindow() != foreground || same_window.is_some_and(|old| old != h) {
+            return Err("Changed window or focus".into());
+        }
+        same_window = Some(h);
+        let names = current()
+            .map(|c| {
+                (0..c.visible)
+                    .map(|i| c.clue(i, 0).0.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let delta = PANEL.with(|p| p.borrow().as_ref().unwrap().added);
+        if names.len() != expected.len()
+            || names.iter().any(|name| !expected.contains(name))
+            || current().is_some_and(|c| {
+                c.scope.is_some() || (0..c.visible).any(|i| c.held(i) != Some(false))
+            })
+            || delta != (visible > 0).then_some(expected.len() - before)
+            || !notebook::points(root, league)
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        {
+            return Err(format!("Unexpected merge at page {n}"));
+        }
+        last_valid = visible > 0;
+        PAGES.set(Pages::for_page(7, delta, Instant::now()));
+        if (PAGES.get().owner != 0) != last_valid {
+            return Err("Unexpected page state".into());
+        }
+        let png = if n == more.len() {
+            out.to_path_buf()
+        } else {
+            out.with_extension(format!("page{n}.png"))
+        };
+        crate::visible_probe::show_capture(h, &png, &PAINTS, || Ok(()))?;
+        println!(
+            "page={n} source={} read={reads} visible={visible} new={} seen={} owned=0 points=0 armed={} names={names:?}",
+            if from_page { "Page" } else { "Alt+R" },
+            expected.len() - before,
+            names.len(),
+            last_valid
+        );
+    }
+    if expected.is_empty() {
+        return Err("No recognized input".into());
+    }
+    let h = popup().unwrap();
+    if expected.len() > MAX {
+        SendMessageW(h, WM_MOUSEWHEEL, (-120i32 << 16) as usize, 0);
+        if PANEL.with(|p| p.borrow().as_ref().unwrap().offset) != 1 {
+            return Err("Seventh row unreachable".into());
+        }
+        SendMessageW(h, WM_MOUSEWHEEL, (120i32 << 16) as usize, 0);
+    }
+    click(h, 71, TOP + 18);
+    SendMessageW(h, WM_CLOSE, 0, 0);
+    open(root, league)?;
+    let h = popup().ok_or("Cannot reopen")?;
+    if !current().is_some_and(|c| c.visible == expected.len() && c.held(0) == Some(true))
+        || PAGES.get().owner != 0
+    {
+        return Err("Reopen lost state or still armed".into());
+    }
+    click(h, 202, 54);
+    let (bottom, saga) = PANEL.with(|p| {
+        let v = p.borrow();
+        let a = v.as_ref().unwrap();
+        (a.bottom(), a.saga)
+    });
+    click(h, 240, bottom + 66);
+    if !notebook::points(root, league)
+        .map_err(|e| e.to_string())?
+        .is_empty()
+    {
+        return Err("Saved without confirming saga".into());
+    }
+    SendMessageW(saga, CB_SETCURSEL, 1, 0);
+    click(h, 240, bottom + 66);
+    let persisted = || notebook::history(root, league).map_err(|e| e.to_string());
+    let saved = persisted()?;
+    if saved.len() != 1
+        || saved[0].stops.len() != expected.len()
+        || (0..saved[0].stops.len())
+            .filter(|&i| saved[0].held(i) == Some(true))
+            .count()
+            != 1
+    {
+        return Err("Binding did not preserve all sightings and exactly one manual mark".into());
+    }
+    let crate::scan::Read::Chart(c) = crate::scan::read(crate::scan::png(input)?)? else {
+        return Err("Use recognized first frame".into());
+    };
+    scanned(root, league, Some(c.clone()), null_mut())?;
+    if !current()
+        .is_some_and(|v| v.scope.is_none() && v.visible == c.visible && v.held(0) == Some(false))
+    {
+        return Err("Old point auto-attached".into());
+    }
+    click(h, 342, 57);
+    if current().is_some() || persisted()?.len() != 1 {
+        return Err("Reset changed history".into());
+    }
+    scanned(root, league, Some(c), null_mut())?;
+    league_changed();
+    open(root, "Fixture B")?;
+    if current().is_some()
+        || !notebook::points(root, "Fixture B")
+            .map_err(|e| e.to_string())?
+            .is_empty()
+    {
+        return Err("League spillover".into());
+    }
+    SendMessageW(popup().unwrap(), WM_CLOSE, 0, 0);
+    println!(
+        "PASS reads={reads} session={} one window, focus unchanged, manual owned=1 after reopen + bind, fresh unbound scan, reset and league isolation",
+        expected.len()
+    );
+    Ok(())
+}
+
+pub(super) unsafe fn review(input: &Path, out: &Path, more: &[PathBuf]) -> Result<(), String> {
     if !crate::visible_probe::is_private()
         || key_command(1, b'R' as isize) != RUMOURS
         || key_command(1, b'E' as isize) != 0
     {
         return Err("Expected isolated Alt+R.".into());
+    }
+    if !more.is_empty() {
+        return review_pages(input, out, more);
     }
     let crate::scan::Read::Chart(chart) = crate::scan::read(crate::scan::png(input)?)? else {
         return Err("No chart".into());
@@ -586,7 +1073,7 @@ pub(super) unsafe fn review(input: &Path, out: &Path) -> Result<(), String> {
         println!("Screen {:?}", chart.clue(i, 0));
     }
     let first = chart.clue(0, 0).0;
-    open(root, league, Some(chart.clone()))?;
+    scanned(root, league, Some(chart.clone()), null_mut())?;
     let (h, k, saga) = PANEL.with(|p| {
         let v = p.borrow();
         let a = v.as_ref().unwrap();
@@ -602,6 +1089,10 @@ pub(super) unsafe fn review(input: &Path, out: &Path) -> Result<(), String> {
     };
     crate::visible_probe::show_capture(h, out, &PAINTS, || Ok(()))?;
     click(h, 82, TOP + 21);
+    if PANEL.with(|p| p.borrow().as_ref().unwrap().editing) {
+        return Err("A mark opened binding".into());
+    }
+    click(h, 185, 55);
     let bottom = PANEL.with(|p| p.borrow().as_ref().unwrap().bottom());
     if !notebook::points(root, league).unwrap().is_empty() {
         return Err("Premature write".into());
@@ -620,6 +1111,9 @@ pub(super) unsafe fn review(input: &Path, out: &Path) -> Result<(), String> {
         c.held(i).ok_or("Unknown state".into())
     };
     let first_mark = status()?;
+    if !first_mark {
+        return Err("Manual mark was lost".into());
+    }
     click(h, 82, TOP + 21);
     if status()? == first_mark {
         return Err("Toggle failed".into());
@@ -633,7 +1127,7 @@ pub(super) unsafe fn review(input: &Path, out: &Path) -> Result<(), String> {
         return Err("History did not open".into());
     }
     SendMessageW(h, WM_CLOSE, 0, 0);
-    open(root, league, None)?;
+    open(root, league)?;
     let new = PANEL.with(|p| p.borrow().as_ref().unwrap().h);
     crate::visible_probe::show_capture(
         new,
@@ -653,7 +1147,7 @@ pub(super) unsafe fn review(input: &Path, out: &Path) -> Result<(), String> {
         return Err("Duplicate changed held".into());
     }
     println!(
-        "Alt+R private window. First click pending, attach point, toggle, undo, history, reopen, duplicate merged. {} rows.",
+        "Alt+R private window. Manual mark, bind session, toggle, undo, history, reopen, duplicate merged. {} rows.",
         chart.visible
     );
     Ok(())

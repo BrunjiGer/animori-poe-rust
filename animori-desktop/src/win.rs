@@ -49,8 +49,9 @@ const OFFER_PREVIEW: u32 = WM_APP + 73;
 const OFFER_HOVER: u32 = WM_APP + 78;
 const TRAY_RETRY: usize = 91;
 const SCAN_WATCH: usize = 92;
+const RUMOUR_PAGE_TIMER:usize=94;
 const PIN_WATCH: usize = 93;
-pub fn review_rumours(input:&Path,out:&Path)->Result<(),String>{unsafe{rumours::review(input,out)}}
+pub fn review_rumours(input:&Path,out:&Path,more:&[std::path::PathBuf])->Result<(),String>{unsafe{rumours::review(input,out,more)}}
 #[path="win_rumours.rs"]
 mod rumours;
 #[path="win_uniques.rs"]
@@ -85,7 +86,7 @@ fn key_busy()->bool {
 fn rumours_status()->&'static str {
     if key_busy() {"Key busy. Remap or open Rumours from Home."}
     else if LIVE_KEYS.load(Ordering::Acquire) && !GAME_KEYS.load(Ordering::Acquire) {"Game shortcut offline. Open Rumours from Home."}
-    else {"Rumours ready in PoE and Animori. Home opens history."}
+    else {"Rumours ready. Use PgUp/PgDn for one read while active."}
 }
 fn matches_menu_key(lp:LPARAM)->bool {
     menu_chord(MENU_BINDING.load(Ordering::Acquire),lp)
@@ -492,6 +493,8 @@ unsafe extern "system" fn hook(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT 
                     | ((down(VK_CONTROL) as isize) << 1)
                     | ((down(VK_SHIFT) as isize) << 2);
                 let id = (flags << 16) | vk;
+                // Physical page keys pass straight through, including when armed.
+                rumours::physical_key(vk as u16,flags,repeated);
                 let cmd=key_command(flags,vk);
                 if cmd != 0 && !(down(VK_RMENU) && down(VK_LCONTROL)) {
                     let game = game_window();
@@ -1093,9 +1096,15 @@ impl App {
             "Criteria changed. Press Enter to search."
         } else { "Choose Trade in Animori to open GGG." });
     }
-    unsafe fn show_rumours(&self, chart:Option<crate::voyage::Chart>) {
+    unsafe fn show_rumours(&self) {
+        self.rumour_result(None,None)
+    }
+    unsafe fn rumour_result(&self, game: Option<HWND>, chart:Option<crate::voyage::Chart>) {
         let count=chart.as_ref().map_or(0,|c|c.visible);
-        let result=rumours::open(self.store.data_dir(),self.settings.league(),chart);
+        let result=match game {
+            Some(source)=>rumours::scanned(self.store.data_dir(),self.settings.league(),chart,source),
+            None=>rumours::open(self.store.data_dir(),self.settings.league()),
+        };
         self.log(crate::diagnostics::Event::Scan{phase:if result.is_ok(){"rumours_open"}else{"rumours_open_failed"},count});
         if let Err(e)=result {self.status(&e);}
     }
@@ -1116,7 +1125,7 @@ impl App {
                     crate::window_surface::reveal(self.root, false, None, !self.fixture);
                 }
             }
-            tray::RUMOURS => self.show_rumours(None),
+            tray::RUMOURS => self.show_rumours(),
             tray::LAST_PRICE if self.fixture && !self.raw_item.is_empty() => {
                 self.return_to = null_mut();
                 self.rebuild_price(true);
@@ -1261,7 +1270,7 @@ impl App {
     }
 
     unsafe fn command(&mut self, id: i32, notice: usize) {
-        if id==OPEN_RUMOURS && notice==0 {self.show_rumours(None);return;}
+        if id==OPEN_RUMOURS && notice==0 {self.show_rumours();return;}
         if id==BACK_TO_LIST && self.win_card.is_some() {
             self.win_card=None;
             self.dismiss_labels_now();
@@ -1422,6 +1431,7 @@ impl App {
                             self.listing_preference = None;
                         }
                         if self.settings.league() != s.league() {
+                            rumours::league_changed();
                             self.raw_item.clear();
                             self.item = Value::Null;
                             self.filters.clear();
@@ -2133,10 +2143,10 @@ impl App {
                 && crate::overlay::is_live(s.game,s.frame))
         };
         if !alive {
-            let fallback=self.scan.as_ref().is_some_and(|s|s.rumour_only&&s.game==game_window()
-                && crate::scan_events::current(s.game,s.ticket));
+            let fallback=self.scan.as_ref().filter(|s|s.rumour_only&&s.game==game_window()
+                && crate::scan_events::current(s.game,s.ticket)).map(|s|s.game);
             self.dismiss_labels_now();
-            if fallback { self.show_rumours(None); }
+            if fallback.is_some() { self.rumour_result(fallback,None); }
         }
     }
     unsafe fn recipe_click(&mut self,ticket:usize,button:HWND){
@@ -2187,11 +2197,10 @@ impl App {
         }
         self.log(crate::diagnostics::Event::ScanShown { phase, quotes: 0, presented: shown });
     }
-    unsafe fn manual_scan(&mut self) {self.capture_once(false,)}
+    unsafe fn manual_scan(&mut self) {rumours::pause();self.capture_once(false,)}
     unsafe fn manual_rumours(&mut self, source:HWND) {
-        if rumours::resume_pending() {return}
-        if self.scan.is_some() || source.is_null() || source!=game_window() {
-            self.show_rumours(None);
+        rumours::pause();
+        if source.is_null() || source!=game_window() || self.scan.is_some() || rumours::busy_editing() {
             return;
         }
         self.capture_once(true)
@@ -2216,7 +2225,6 @@ impl App {
                 phase: "game_not_foreground",
                 count: 0,
             });
-            if rumour_only {self.show_rumours(None);}
             return;
         }
         self.return_to = game;
@@ -2226,7 +2234,7 @@ impl App {
         let ticket = crate::scan_events::begin(game);
         self.scan_mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_observer), GetModuleHandleW(null()), 0);
         let started = Instant::now();
-        match crate::scan::once(game) {
+        match rumours::without_panel(||crate::scan::once(game)) {
             Ok((bounds, frame)) => {
                 self.log(Event::Scan {
                     phase: "one_frame_captured",
@@ -2258,7 +2266,7 @@ impl App {
                 if rumour_only {
                     crate::scan_events::retire(game, ticket);
                     self.release_scan_mouse();
-                    self.show_rumours(None);
+                    if game==game_window() { self.rumour_result(Some(game),None); }
                 } else {
                     self.scan_failure(game, ticket, crate::overlay::Frame::window(game),
                         "capture_failed", "Alt+F: No image. Focus the game and try again.");
@@ -2280,13 +2288,14 @@ impl App {
         };
         // Reject a stale result before it can change the notebook, ledger,
         // selected stash or price queue. A cursor move alone keeps the ticket.
-        if !job.accepts(frame, self.settings.league(), crate::scan_events::current(job.game, job.ticket)) {
+        if !job.accepts(frame, self.settings.league(), crate::scan_events::current(job.game, job.ticket))
+            || (job.rumour_only && (job.game!=game_window() || !crate::overlay::matches_window_frame(job.game, job.bounds))) {
             let fallback=job.rumour_only && job.game==game_window() && crate::scan_events::current(job.game,job.ticket);
             crate::scan_events::retire(job.game,job.ticket);
             self.release_scan_mouse();
             KillTimer(self.root, SCAN_WATCH);
             self.log(Event::Scan { phase: "stale_scan_ignored", count: 0 });
-            if fallback { self.show_rumours(None); }
+            if fallback { self.rumour_result(Some(job.game),None); }
             return;
         }
         if job.rumour_only {
@@ -2294,7 +2303,7 @@ impl App {
             self.release_scan_mouse();
             KillTimer(self.root,SCAN_WATCH);
             let chart=match result { Ok(crate::scan::Read::Chart(c))=>Some(c), _=>None };
-            self.show_rumours(chart);
+            self.rumour_result(Some(job.game),chart);
             return
         }
         let read = match result {
@@ -3031,7 +3040,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             // Menu requests can never capture. Only the trusted game
             // keyboard callback supplies a foreground game window.
-            WM_HOTKEY if wp==MENU_KEY as usize && matches_menu_key(lp) => app.show_rumours(None),
+            WM_HOTKEY if wp==MENU_KEY as usize && matches_menu_key(lp) => app.show_rumours(),
             RUMOURS if KEY_RUMOUR.load(Ordering::Acquire)!=0 => app.manual_rumours(lp as HWND),
             n if tools::is_search(n)=>{
                 let verified = !app.fixture && lp!=0 && lp as HWND==game_window();
@@ -3046,6 +3055,11 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             RECIPE_CLICK => app.recipe_click(wp,lp as HWND),
             HIDE_LABELS => app.scan_input_dismissal(wp),
             WM_TIMER if wp == SCAN_WATCH => app.watch_scan(),
+            WM_TIMER if wp == RUMOUR_PAGE_TIMER => {
+                if let Some(game)=rumours::tick(app.root) && KEY_RUMOUR.load(Ordering::Acquire)!=0 {
+                    app.manual_rumours(game);
+                }
+            },
             price_view::MARKET_SCROLL if matches!(app.mode,Mode::Price)=>app.market_track_scroll(wp,lp as HWND),
             price_view::PRICE_ESCAPE if matches!(app.mode,Mode::Price)=>app.price_escape(),
             price_view::PRICE_ESCAPE if matches!(app.mode,Mode::Home) && app.win_card.is_some() => app.command(BACK_TO_LIST,0),

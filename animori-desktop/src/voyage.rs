@@ -2,6 +2,7 @@
 //! coordinates, chat or arbitrary OCR text. A sighting isn't ownership.
 use crate::{ritual_model::Rect, scan::Line};
 pub mod notebook;
+pub mod session;
 
 struct Entry(&'static str, &'static str, &'static str, u8);
 // English game identifiers. Priorities are local farming preferences, not prices.
