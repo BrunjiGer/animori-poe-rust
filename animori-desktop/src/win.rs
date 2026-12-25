@@ -3098,6 +3098,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             filter_panel::F_PICK_TIER => app.filter_pick(wp as HWND),
             filter_panel::F_PICK_SOURCE => app.filter_select_source(wp as HWND, lp != 0),
             filter_panel::F_SOURCE_RESULT => app.read_filter_scan(),
+            filter_panel::F_PACK_RESULT => app.read_official_pack(),
             filter_panel::F_SCROLL_TIER => app.filter_scrolled(wp as HWND),
             WM_TIMER if wp == PIN_WATCH => {
                 if !app.pinned_price || !matches!(app.mode,Mode::Price) {

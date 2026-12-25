@@ -12,6 +12,7 @@ mod desk_ink;
 mod diagnostics;
 mod compact_price;
 mod filter_workspace;
+mod official_filter;
 mod hideout;
 mod install;
 mod public_release;
@@ -91,6 +92,7 @@ fn main() {
             detail
         }),
         Some("--public-window") if args.len()==1 => public_session::window().map_err(|e| format!("{e:#}")),
+        Some("--sound-pack-public-health") if args.len()==1 => official_filter::public_health(),
         Some("--filter-folder-health") if args.len() == 2 => (|| -> Result<(), String> {
             use std::sync::atomic::AtomicBool;
             let scan = filter_workspace::list_source_filters(std::path::Path::new(&args[1]), &AtomicBool::new(false))

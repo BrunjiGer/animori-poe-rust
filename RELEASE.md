@@ -8,6 +8,10 @@
 - When upgrading **from .34**, follow that launcher's prompt to exit and reopen manually. The two-step controls above take effect once .50 is running. The launcher checks newer immutable `v1.9.0-preview.N` releases in this repository, the exact filename and GitHub's SHA-256. Updates require a user request. After a rollback, the updater skips releases up to and including the highest version already accepted.
 - The setup and app are **not Authenticode-signed**. Windows can show an unknown publisher or SmartScreen warning. GitHub HTTPS, immutable release metadata and SHA-256 verification are not a Windows publisher certificate; do not bypass a warning if you cannot verify the source. Direct downloads can be checked against SHA256SUMS.txt.
 
+## Animori Poe .54 — filter update
+
+Open **Animori Sound Pack → Update filter** to download the latest published Animori Base and sounds without sign-in. On first use in PoE 2 select **Animori Sound Pack - Official** and reload. Later updates use the same filename; reload it in the game. The separate local/managed copies and other settings are preserved. The application verifies immutable GitHub release metadata and SHA-256 before installation. No author login or publishing control is included.
+
 ## Animori Poe .51 • Windows x64 Friend preview
 
 **Updating from .50** — Open the tray icon, then **Settings → Advanced settings → Check for updates → Update & restart**. Confirm the launcher download. New users should run **AnimoriPoe-Setup-win-x64.exe**. The App EXE is the updater payload.

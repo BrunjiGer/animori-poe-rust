@@ -7,6 +7,10 @@ An unofficial Windows x64 companion for Path of Exile 2, written in Rust. Downlo
 - [saxe78/poe2pricer](https://github.com/saxe78/poe2pricer/tree/1cfc78b83e3c87ee1a0c1176853866a1cd39f8bb) is Animori Poe's original project base. Its MIT licence and credits are preserved.
 - [Sidekick v2026.12.6](https://github.com/Sidekick-Poe/Sidekick/tree/v2026.12.6/src) informed the workflows for price checks, modifier selection, map warnings, saved searches and wealth snapshots. The native workflows were developed independently in Rust. This preview includes no Sidekick executable, source files, graphics or data.
 
+## Animori Poe .54 — filter update
+
+Open **Animori Sound Pack → Update filter** to download the latest published Animori Base and sounds without sign-in. On first use in PoE 2 select **Animori Sound Pack - Official** and reload. Later updates use the same filename; reload it in the game. The separate local/managed copies and other settings are preserved. The application verifies immutable GitHub release metadata and SHA-256 before installation. No author login or publishing control is included.
+
 ## Animori Poe .51 • Windows x64 Friend preview
 
 **Updating from .50** — Open the tray icon, then **Settings → Advanced settings → Check for updates → Update & restart**. Confirm the launcher download. New users should run **AnimoriPoe-Setup-win-x64.exe**. The App EXE is the updater payload.

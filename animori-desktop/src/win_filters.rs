@@ -109,6 +109,8 @@ const SOURCE_ROW: i32 = 32;
 const SOURCE_MAX_VISIBLE: i32 = 7;
 pub(super) const SOURCE_PANEL: u32 = 0x292020;
 const F_UPDATE: i32 = 3002;
+const F_DOWNLOAD: i32 = 3009;
+pub(super) const F_PACK_RESULT: u32 = WM_APP + 42;
 const F_PREV: i32 = 3003;
 pub(super) const F_NEXT: i32 = 3004;
 pub(super) const F_ROWS: i32 = 3007;
@@ -140,6 +142,8 @@ pub(super) struct FiltersUi {
     prev: HWND,
     next: HWND,
     update: HWND,
+    download: HWND,
+    pack_job: Option<mpsc::Receiver<Result<(u32, PathBuf), String>>>,
     rows: Vec<TierRow>,
     status: String,
     test: Option<TestPaths>,
@@ -326,7 +330,7 @@ unsafe fn stroke(dc: HDC, points: &[POINT], color: u32, width: i32) {
 pub(super) unsafe fn editorial_button(d: &DRAWITEMSTRUCT, font: HFONT, id: i32) -> bool {
     if !theme::filter_mode()
         || ![
-            F_NAV, F_UPDATE, F_SOURCE, F_BROWSE, F_FOLDER, F_PREV, F_NEXT, UI_MODE, BTN_MODE,
+            F_NAV, F_UPDATE, F_DOWNLOAD, F_SOURCE, F_BROWSE, F_FOLDER, F_PREV, F_NEXT, UI_MODE, BTN_MODE,
             BSETTINGS, BMIN, BCLOSE,
         ]
         .contains(&id)
@@ -338,7 +342,7 @@ pub(super) unsafe fn editorial_button(d: &DRAWITEMSTRUCT, font: HFONT, id: i32) 
     let hot = theme::is_hot(d.hwndItem);
     let pressed = d.itemState & ODS_SELECTED != 0;
     let tiny = id == F_PREV || id == F_NEXT;
-    let on_paper = [F_UPDATE, F_SOURCE, F_BROWSE, F_FOLDER].contains(&id);
+    let on_paper = [F_UPDATE, F_DOWNLOAD, F_SOURCE, F_BROWSE, F_FOLDER].contains(&id);
     let background = if on_paper {
         CREAM
     } else if tiny {
@@ -351,7 +355,7 @@ pub(super) unsafe fn editorial_button(d: &DRAWITEMSTRUCT, font: HFONT, id: i32) 
     let mut rc = r;
     let onboarding = id == F_SOURCE
         && GetWindowLongW(GetDlgItem(GetParent(d.hwndItem), F_UPDATE), GWL_STYLE) as u32 & WS_VISIBLE == 0;
-    let fg = if id == F_NAV || id == F_UPDATE || onboarding {
+    let fg = if id == F_NAV || id == F_UPDATE || id == F_DOWNLOAD || onboarding {
         let tone = if !enabled {
             0xa99083
         } else if pressed {
@@ -615,7 +619,8 @@ impl App {
             self.sp(ROW_H) as isize,
         );
         self.filter_ui.note = self.label("", 80, 272, 808, 52);
-        self.filter_ui.source = self.btn("Choose filter", F_SOURCE, 69, 478, 373);
+        self.filter_ui.source = self.btn("Choose filter", F_SOURCE, 69, 478, 178);
+        self.filter_ui.download = self.btn("Update filter", F_DOWNLOAD, 253, 478, 190);
         self.btn("Browse…", F_BROWSE, 449, 478, 73);
         self.btn("Folder…", F_FOLDER, 524, 478, 72);
         self.filter_ui.counter = self.label("", 603, 484, 62, 24);
@@ -722,7 +727,7 @@ impl App {
             if input.is_some() {
                 "No explicit sound tiers in this filter. Update keeps the original rules and sounds."
             } else {
-                "Choose a local filter or browse for a .filter file.\r\nYour sound changes are saved in a separate copy."
+                "Click Update filter to download Animori Base + sounds.\r\nOr choose a local filter; local copies stay separate."
             },
         );
         EnableWindow(
@@ -730,6 +735,8 @@ impl App {
             (input.is_some() && self.filter_ui.work.is_some()) as i32,
         );
         ShowWindow(self.filter_ui.update, if input.is_some() { SW_SHOWNA } else { SW_HIDE });
+        EnableWindow(self.filter_ui.download, self.filter_ui.pack_job.is_none() as i32);
+        show(self.filter_ui.download, if self.filter_ui.pack_job.is_some() {"Downloading..."} else {"Update filter"});
         let has_overrides = self.local_overrides();
         show(self.filter_ui.update, if has_overrides { "Apply my sounds" } else { "Save local copy" });
         let selected = input
@@ -767,7 +774,7 @@ impl App {
         ensure!(self.fixture && self.filter_ui.const_sample.is_none());
         ensure!(visible(self.filter_ui.source) && !visible(self.filter_ui.update)
             && window_text(self.filter_ui.source) == "Choose filter");
-        ensure!(GetDlgItem(self.root, 3009).is_null() && GetDlgItem(self.root, 3010).is_null());
+        ensure!(visible(self.filter_ui.download) && window_text(self.filter_ui.download) == "Update filter" && GetDlgItem(self.root, 3010).is_null());
         Ok(())
     }
 
@@ -1413,6 +1420,59 @@ impl App {
         Ok(())
     }
 
+    unsafe fn begin_official_pack(&mut self) -> Result<()> {
+        if self.fixture || self.filter_ui.pack_job.is_some() {
+            return Ok(());
+        }
+        let configured = self.filter_ui.work.as_ref().and_then(|ws| ws.source_folder().ok().flatten())
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Path of Exile 2")));
+        let folder = configured.or_else(|| documents_filter_folder().filter(|p| p.is_dir()))
+            .or_else(|| folder_dialog(self.root, "Select your Path of Exile 2 Documents folder", None));
+        let Some(folder) = folder else { return Ok(()); };
+        ensure!(folder.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Path of Exile 2")),
+            "Choose the main Path of Exile 2 Documents folder.");
+        let (tx, rx) = mpsc::channel();
+        let hwnd = self.root as isize;
+        std::thread::Builder::new().name("official-filter-download".into()).spawn(move || {
+            let answer = crate::official_filter::fetch_install(&folder).map_err(|e| format!("{e:#}"));
+            if tx.send(answer).is_ok() {
+                unsafe { PostMessageW(hwnd as HWND, F_PACK_RESULT, 0, 0); }
+            }
+        })?;
+        self.filter_ui.pack_job = Some(rx);
+        self.filter_status("Downloading the latest Animori Base filter and sounds...");
+        Ok(())
+    }
+
+    pub(super) unsafe fn read_official_pack(&mut self) {
+        let Some(job) = &self.filter_ui.pack_job else { return; };
+        let answer = match job.try_recv() {
+            Ok(answer) => answer,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Filter download ended unexpectedly.".into()),
+        };
+        self.filter_ui.pack_job = None;
+        let status = match answer {
+            Ok((v, path)) => {
+                let same_or_none = self.filter_ui.const_sample.as_ref().is_none_or(|i| i.source_path.as_ref() == Some(&path));
+                if same_or_none {
+                    if let Ok(input) = Input::local(&path) {
+                        if let Some(ws) = self.filter_ui.work.as_mut() {
+                            let _ = ws.remember_source(&input);
+                        }
+                        self.filter_ui.const_sample = Some(input);
+                    }
+                }
+                format!("Installed v{v}. In PoE 2 choose Animori Sound Pack - Official, then reload.")
+            }
+            Err(error) => error,
+        };
+        self.filter_ui.status = status;
+        if matches!(self.mode, Mode::Filters) {
+            self.refresh_filter_rows(false);
+        }
+    }
+
     pub(super) unsafe fn filter_command(&mut self, id: i32) {
         match id {
             UI_MODE => {
@@ -1477,6 +1537,10 @@ impl App {
                     self.filter_status(&format!("{error}"));
                 }
                 return;
+            }
+            F_DOWNLOAD => {
+                self.close_filter_sources(false);
+                self.begin_official_pack()
             }
             F_UPDATE => {
                 self.close_filter_sources(false);
@@ -1958,8 +2022,10 @@ impl App {
                 && window_text(self.filter_ui.note).contains("No explicit"),
             "Plain filter incorrectly invents tiers"
         );
-        // Stale command IDs from older versions must never start a download or publication.
-        for id in [3009, 3010] {
+        // Fixture mode cannot install a real pack; the retired publishing command stays absent.
+        ensure!(!GetDlgItem(self.root, F_DOWNLOAD).is_null());
+        self.command(F_DOWNLOAD, BN_CLICKED as usize);
+        for id in [3010] {
             ensure!(GetDlgItem(self.root, id).is_null());
             self.command(id, BN_CLICKED as usize);
         }

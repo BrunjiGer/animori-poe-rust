@@ -31,7 +31,7 @@ fn ckaiba_tier(comment: &str) -> Option<String> {
             if tier.replace(value).is_some() {
                 return None;
             }
-        } else if let Some(value) = token.strip_prefix('%') {
+        } else if let Some(value) = token.strip_prefix('%').or_else(|| token.strip_prefix("FB-FIXED-")) {
             if layout
                 || value.is_empty()
                 || value.len() > 16
@@ -409,6 +409,7 @@ mod tests {
     fn ckaiba_metadata_groups_verified_currency_subtypes_but_not_special_uniques() {
         for (comment, label) in [
             ("$type->currency $tier->a !currency_a", "Currency A"),
+            ("FB-FIXED-H8 $type->currency $tier->a !currency_a", "Currency A"),
             (
                 "%H8 $type->currency->emotions $tier->a !currency_a",
                 "Emotions A",
