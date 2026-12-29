@@ -93,6 +93,7 @@ fn main() {
         }),
         Some("--public-window") if args.len()==1 => public_session::window().map_err(|e| format!("{e:#}")),
         Some("--sound-pack-public-health") if args.len()==1 => official_filter::public_health(),
+        Some("--sound-pack-uber-public-health") if args.len()==1 => official_filter::public_health_pack(official_filter::Pack::Uber),
         Some("--filter-folder-health") if args.len() == 2 => (|| -> Result<(), String> {
             use std::sync::atomic::AtomicBool;
             let scan = filter_workspace::list_source_filters(std::path::Path::new(&args[1]), &AtomicBool::new(false))
@@ -241,6 +242,8 @@ fn main() {
             }
             _ => Err("Fixture scale must be 100 or 125".into()),
         },
+        Some("--ui-selftest-isolated") if args.len()==1 => visible_probe::isolated(|| win::run(
+            Some("Item Class: Rings\nRarity: Rare\nStorm Loop\nGold Ring\n--------\n+45% to Fire Resistance\n+45% to Cold Resistance\n+32% to Chaos Resistance\n+126 to maximum Life"), true, false, None)),
         Some("--ui-fixture" | "--ui-selftest" | "--render-price") => {
             let render = args
                 .get(1)

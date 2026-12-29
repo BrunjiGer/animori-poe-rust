@@ -16,10 +16,37 @@ const ASSET: &str = "Animori-Sound-Pack.json.gz";
 pub(crate) const FILE: &str = "Animori Sound Pack - Official.filter";
 const SOUND_ROOT: &str = "AnimoriOfficialSounds";
 const MARK: &str = "# Animori official release v";
+pub(crate) const UBER_FILE: &str = "Animori Uber - Official.filter";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pack {
+    Base,
+    Uber,
+}
+impl Pack {
+    pub(crate) fn name(self) -> &'static str {
+        match self { Self::Base => "Base", Self::Uber => "Uber" }
+    }
+    fn prefix(self) -> &'static str {
+        match self { Self::Base => PREFIX, Self::Uber => "animori-uber-filter-v" }
+    }
+    fn asset(self) -> &'static str {
+        match self { Self::Base => ASSET, Self::Uber => "Animori-Uber-Sound-Pack.json.gz" }
+    }
+    pub(crate) fn file(self) -> &'static str {
+        match self { Self::Base => FILE, Self::Uber => UBER_FILE }
+    }
+    fn sound_root(self) -> &'static str {
+        match self { Self::Base => SOUND_ROOT, Self::Uber => "AnimoriUberOfficialSounds" }
+    }
+    fn mark(self) -> &'static str {
+        match self { Self::Base => MARK, Self::Uber => "# Animori Uber official release v" }
+    }
+}
 const MAX_DOWNLOAD: usize = 20 * 1024 * 1024;
 const MAX_EXPANDED: usize = 72 * 1024 * 1024;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Bundle {
     filter: String,
@@ -83,7 +110,7 @@ fn safe_name(s: &str) -> bool {
                 | "LPT9"
         )
 }
-fn prepare(b: Bundle, version: u32) -> Result<(String, BTreeMap<String, Vec<u8>>)> {
+fn prepare(b: Bundle, version: u32, pack: Pack) -> Result<(String, BTreeMap<String, Vec<u8>>)> {
     ensure!(
         b.filter.len() <= 2 * 1024 * 1024 && !b.filter.contains('\0') && b.sounds.len() <= 96,
         "Invalid filter pack."
@@ -103,7 +130,7 @@ fn prepare(b: Bundle, version: u32) -> Result<(String, BTreeMap<String, Vec<u8>>
     }
     let mut used = BTreeSet::new();
     let mut directives = 0;
-    let mut filter = format!("{MARK}{version}\n");
+    let mut filter = format!("{}{version}\n", pack.mark());
     for line in b.filter.trim_start_matches('\u{feff}').lines() {
         if line.starts_with("#Online Item Filter")
             || [
@@ -155,8 +182,8 @@ fn prepare(b: Bundle, version: u32) -> Result<(String, BTreeMap<String, Vec<u8>>
                 used.insert(name.clone());
                 let indent = line.len() - trimmed.len();
                 filter.push_str(&format!(
-                    "{}{command} \"{SOUND_ROOT}/v{version}/{name}\"{tail}",
-                    &line[..indent]
+                    "{}{command} \"{}/v{version}/{name}\"{tail}",
+                    &line[..indent], pack.sound_root()
                 ));
             }
         } else {
@@ -170,10 +197,10 @@ fn prepare(b: Bundle, version: u32) -> Result<(String, BTreeMap<String, Vec<u8>>
     );
     Ok((filter, sounds))
 }
-fn install(root: &Path, version: u32, b: Bundle) -> Result<PathBuf> {
-    let (filter, sounds) = prepare(b, version)?;
+fn install(root: &Path, version: u32, b: Bundle, pack: Pack) -> Result<PathBuf> {
+    let (filter, sounds) = prepare(b, version, pack)?;
     plain(root, true)?;
-    let target = root.join(FILE);
+    let target = root.join(pack.file());
     // Serializes updates even if two installed versions are open.
     let lock = root.join(".animori-official-filter.lock");
     match fs::symlink_metadata(&lock) {
@@ -197,8 +224,8 @@ fn install(root: &Path, version: u32, b: Bundle) -> Result<PathBuf> {
                     "The filter path is not a regular file."
                 );
                 let old = bounded(fs::File::open(&target)?, 3 * 1024 * 1024)?;
-                let v=std::str::from_utf8(&old)?.lines().next().and_then(|s|s.strip_prefix(MARK)).and_then(ver)
-                    .context("An unrelated filter already uses the name Animori Sound Pack - Official.filter. Nothing was overwritten.")?;
+                let v=std::str::from_utf8(&old)?.lines().next().and_then(|s|s.strip_prefix(pack.mark())).and_then(ver)
+                    .with_context(|| format!("An unrelated filter already uses the name {}. Nothing was overwritten.", pack.file()))?;
                 ensure!(
                     v <= version,
                     "The installed filter is newer. Nothing was changed."
@@ -212,7 +239,7 @@ fn install(root: &Path, version: u32, b: Bundle) -> Result<PathBuf> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
         };
-        let base = root.join(SOUND_ROOT);
+        let base = root.join(pack.sound_root());
         let dir = base.join(format!("v{version}"));
         for folder in [&base, &dir] {
             match fs::create_dir(folder) {
@@ -257,7 +284,7 @@ fn plain(p: &Path, dir: bool) -> Result<()> {
     );
     Ok(())
 }
-pub fn fetch_install(root: &Path) -> Result<(u32, PathBuf)> {
+pub fn fetch_install(root: &Path, pack: Pack) -> Result<(u32, PathBuf)> {
     let client = http()?;
     let r = client
         .get(format!(
@@ -276,12 +303,12 @@ pub fn fetch_install(root: &Path) -> Result<(u32, PathBuf)> {
     let (v, r) = releases
         .into_iter()
         .filter(|r| !r.draft)
-        .filter_map(|r| Some((ver(r.tag_name.strip_prefix(PREFIX)?)?, r)))
+        .filter_map(|r| Some((ver(r.tag_name.strip_prefix(pack.prefix())?)?, r)))
         .max_by_key(|(v, _)| *v)
         .context("No official filter pack has been published on GitHub yet.")?;
     let url = format!(
-        "https://github.com/{REPO}/releases/download/{}/{ASSET}",
-        r.tag_name
+        "https://github.com/{REPO}/releases/download/{}/{}",
+        r.tag_name, pack.asset()
     );
     ensure!(
         r.immutable
@@ -291,13 +318,13 @@ pub fn fetch_install(root: &Path) -> Result<(u32, PathBuf)> {
     let mut assets = r
         .assets
         .iter()
-        .filter(|a| a.name.eq_ignore_ascii_case(ASSET));
+        .filter(|a| a.name.eq_ignore_ascii_case(pack.asset()));
     let a = assets
         .next()
         .context("Official filter pack is missing from GitHub.")?;
     ensure!(
         assets.next().is_none()
-            && a.name == ASSET
+            && a.name == pack.asset()
             && a.state == "uploaded"
             && a.browser_download_url == url
             && (1..=MAX_DOWNLOAD).contains(&a.size),
@@ -329,29 +356,39 @@ pub fn fetch_install(root: &Path) -> Result<(u32, PathBuf)> {
     );
     let b: Bundle =
         serde_json::from_slice(&bounded(GzDecoder::new(bytes.as_slice()), MAX_EXPANDED)?)?;
-    Ok((v, install(root, v, b)?))
+    Ok((v, install(root, v, b, pack)?))
 }
 /// Exercise the same anonymous download and installer used by the button.
-pub fn public_health() -> Result<(), String> {
+pub fn public_health() -> Result<(), String> { public_health_pack(Pack::Base) }
+pub fn public_health_pack(pack: Pack) -> Result<(), String> {
     (|| -> Result<()> {
         let target = tempfile::tempdir()?;
         let unrelated = target.path().join("Animori Base.filter");
         fs::write(&unrelated, b"Show\n")?;
-        let (version, installed) = fetch_install(target.path())?;
+        let (version, installed) = fetch_install(target.path(), pack)?;
         let before = fs::read(&installed)?;
         let input = crate::filter_workspace::Input::local(&installed)?;
         let tiers = input.tiers();
         ensure!(!tiers.is_empty(), "Installed filter has no recognized tier groups.");
-        let audio = target.path().join(SOUND_ROOT).join(format!("v{version}"));
+        let audio = target.path().join(pack.sound_root()).join(format!("v{version}"));
         let count = fs::read_dir(audio)?.collect::<std::io::Result<Vec<_>>>()?.len();
         ensure!(count > 0, "No downloaded audio.");
-        let (again, path) = fetch_install(target.path())?;
+        let (again, path) = fetch_install(target.path(), pack)?;
         ensure!(again == version && path == installed && fs::read(&path)? == before,
             "Repeat update did not preserve identical installed bytes.");
         ensure!(fs::read(&unrelated)? == b"Show\n", "A local filter was changed.");
-        println!("Official filter v{version}: {count} MP3, {} named tiers; repeated update and unrelated filter verified.", tiers.len());
+        println!("Official {} filter v{version}: {count} MP3, {} named tiers; repeated update and unrelated filter verified.", pack.name(), tiers.len());
         Ok(())
     })().map_err(|e|e.to_string())
+}
+
+// Used only by the native fixture button test; never downloads or touches the live profile.
+pub(crate) fn fixture_install(root: &Path, pack: Pack) -> Result<(u32, PathBuf)> {
+    let bundle = Bundle {
+        filter: "Show # tier: S\n  BaseType \"Divine Orb\"\n  CustomAlertSound \"Demo.mp3\" 80\n".into(),
+        sounds: BTreeMap::from([("Demo.mp3".into(), b"ID3synthetic".to_vec())]),
+    };
+    Ok((1, install(root, 1, bundle, pack)?))
 }
 
 #[cfg(test)]
@@ -366,13 +403,13 @@ mod tests {
     #[test]
     fn keeps_name_and_sound_paths_when_updating() {
         let d = tempfile::tempdir().unwrap();
-        let p = install(d.path(), 1, pack("DivineOrb.mp3")).unwrap();
+        let p = install(d.path(), 1, pack("DivineOrb.mp3"), Pack::Base).unwrap();
         assert!(
             fs::read_to_string(&p)
                 .unwrap()
                 .contains("AnimoriOfficialSounds/v1/divineorb.mp3")
         );
-        assert_eq!(install(d.path(), 2, pack("divineorb.MP3")).unwrap(), p);
+        assert_eq!(install(d.path(), 2, pack("divineorb.MP3"), Pack::Base).unwrap(), p);
         assert!(
             fs::read_to_string(&p)
                 .unwrap()
@@ -383,7 +420,7 @@ mod tests {
                 .join("AnimoriOfficialSounds/v2/divineorb.mp3")
                 .is_file()
         );
-        assert!(install(d.path(), 1, pack("DivineOrb.mp3")).is_err());
+        assert!(install(d.path(), 1, pack("DivineOrb.mp3"), Pack::Base).is_err());
     }
     #[test]
     fn refuses_path_escape_missing_asset_import_and_unmanaged_filter() {
@@ -394,13 +431,37 @@ mod tests {
             "absent.mp3",
             "NUL.mp3",
         ] {
-            assert!(install(d.path(), 1, pack(name)).is_err());
+            assert!(install(d.path(), 1, pack(name), Pack::Base).is_err());
         }
         let mut b = pack("DivineOrb.mp3");
         b.filter.push_str("Import \"outside.filter\"\n");
-        assert!(install(d.path(), 1, b).is_err());
+        assert!(install(d.path(), 1, b, Pack::Base).is_err());
         fs::write(d.path().join(FILE), "Show\n").unwrap();
-        assert!(install(d.path(), 1, pack("DivineOrb.mp3")).is_err());
+        assert!(install(d.path(), 1, pack("DivineOrb.mp3"), Pack::Base).is_err());
         assert_eq!(fs::read_to_string(d.path().join(FILE)).unwrap(), "Show\n");
     }
+    #[test]
+    fn variants_are_isolated_and_cannot_overwrite_each_other() {
+        let d = tempfile::tempdir().unwrap();
+        let base = install(d.path(), 3, pack("DivineOrb.mp3"), Pack::Base).unwrap();
+        let before = fs::read(&base).unwrap();
+        fs::write(d.path().join("Animori Uber.filter"), b"Show\n").unwrap();
+        let mut uber = pack("DivineOrb.mp3");
+        uber.sounds.insert("DivineOrb.mp3".into(), b"ID3different".to_vec());
+        let path = install(d.path(), 1, uber.clone(), Pack::Uber).unwrap();
+        assert_ne!(path, base);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# Animori Uber official release v1\n"));
+        assert!(text.contains("AnimoriUberOfficialSounds/v1/divineorb.mp3"));
+        assert_eq!(fs::read(d.path().join("AnimoriOfficialSounds/v3/divineorb.mp3")).unwrap(), b"ID3synthetic");
+        assert_eq!(fs::read(d.path().join("AnimoriUberOfficialSounds/v1/divineorb.mp3")).unwrap(), b"ID3different");
+        assert_eq!(fs::read(&base).unwrap(), before);
+        assert_eq!(fs::read(d.path().join("Animori Uber.filter")).unwrap(), b"Show\n");
+        assert_eq!(install(d.path(), 1, uber, Pack::Uber).unwrap(), path);
+        fs::write(&path, b"Show\n").unwrap();
+        assert!(install(d.path(), 2, pack("DivineOrb.mp3"), Pack::Uber).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"Show\n");
+        assert_eq!(fs::read(&base).unwrap(), before);
+    }
+
 }

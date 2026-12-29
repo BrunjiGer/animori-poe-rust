@@ -46,6 +46,28 @@ pub(super) unsafe fn file_dialog(owner: HWND, caption: &str, filter: &str) -> Op
     let last = buf.iter().position(|&c| c == 0)?;
     (last > 0).then(|| PathBuf::from(OsString::from_wide(&buf[..last])))
 }
+// SHBrowseForFolder may send BFFM_INITIALIZED before the folder is
+// selected and Save is enabled. Only the synthetic picker sets this timer.
+// The fixture verifies the exact saved directory after the dialog closes.
+const PICKER_TEST: usize = 0x414e;
+unsafe extern "system" fn picker_test_tick(
+    h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, retries: usize,
+) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        KillTimer(h, id);
+        RemoveWindowSubclass(h, Some(picker_test_tick), id);
+    } else if msg == WM_TIMER && wp == id {
+        let button = GetDlgItem(h, IDOK);
+        if retries == 0 || SetWindowSubclass(h, Some(picker_test_tick), id, retries - 1) == 0 {
+            KillTimer(h, id);
+            PostMessageW(h, WM_CLOSE, 0, 0);
+        } else if !button.is_null() && IsWindowEnabled(button) != 0 && window_text(button) == "Save" {
+            PostMessageW(button, BM_CLICK, 0, 0);
+        }
+        return 0;
+    }
+    DefSubclassProc(h, msg, wp, lp)
+}
 unsafe extern "system" fn folder_dialog_ready(
     hwnd: HWND,
     msg: u32,
@@ -56,10 +78,9 @@ unsafe extern "system" fn folder_dialog_ready(
         SendMessageW(hwnd, BFFM_SETOKTEXT, 0, w("Save").as_ptr() as LPARAM);
         if fixture != 0 {
             SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, fixture);
-            let save = GetDlgItem(hwnd, IDOK);
-            if !save.is_null() && window_text(save) == "Save" {
-                PostMessageW(save, BM_CLICK, 0, 0);
-            } else {
+            if SetWindowSubclass(hwnd, Some(picker_test_tick), PICKER_TEST, 20) == 0
+                || SetTimer(hwnd, PICKER_TEST, 250, None) == 0
+            {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
         }
@@ -110,6 +131,7 @@ const SOURCE_MAX_VISIBLE: i32 = 7;
 pub(super) const SOURCE_PANEL: u32 = 0x292020;
 const F_UPDATE: i32 = 3002;
 const F_DOWNLOAD: i32 = 3009;
+const F_DOWNLOAD_UBER: i32 = 3011;
 pub(super) const F_PACK_RESULT: u32 = WM_APP + 42;
 const F_PREV: i32 = 3003;
 pub(super) const F_NEXT: i32 = 3004;
@@ -143,7 +165,9 @@ pub(super) struct FiltersUi {
     next: HWND,
     update: HWND,
     download: HWND,
+    download_uber: HWND,
     pack_job: Option<mpsc::Receiver<Result<(u32, PathBuf), String>>>,
+    pack_source_at_start: Option<PathBuf>,
     rows: Vec<TierRow>,
     status: String,
     test: Option<TestPaths>,
@@ -330,7 +354,7 @@ unsafe fn stroke(dc: HDC, points: &[POINT], color: u32, width: i32) {
 pub(super) unsafe fn editorial_button(d: &DRAWITEMSTRUCT, font: HFONT, id: i32) -> bool {
     if !theme::filter_mode()
         || ![
-            F_NAV, F_UPDATE, F_DOWNLOAD, F_SOURCE, F_BROWSE, F_FOLDER, F_PREV, F_NEXT, UI_MODE, BTN_MODE,
+            F_NAV, F_UPDATE, F_DOWNLOAD, F_DOWNLOAD_UBER, F_SOURCE, F_BROWSE, F_FOLDER, F_PREV, F_NEXT, UI_MODE, BTN_MODE,
             BSETTINGS, BMIN, BCLOSE,
         ]
         .contains(&id)
@@ -342,7 +366,7 @@ pub(super) unsafe fn editorial_button(d: &DRAWITEMSTRUCT, font: HFONT, id: i32) 
     let hot = theme::is_hot(d.hwndItem);
     let pressed = d.itemState & ODS_SELECTED != 0;
     let tiny = id == F_PREV || id == F_NEXT;
-    let on_paper = [F_UPDATE, F_DOWNLOAD, F_SOURCE, F_BROWSE, F_FOLDER].contains(&id);
+    let on_paper = [F_UPDATE, F_DOWNLOAD, F_DOWNLOAD_UBER, F_SOURCE, F_BROWSE, F_FOLDER].contains(&id);
     let background = if on_paper {
         CREAM
     } else if tiny {
@@ -355,7 +379,7 @@ pub(super) unsafe fn editorial_button(d: &DRAWITEMSTRUCT, font: HFONT, id: i32) 
     let mut rc = r;
     let onboarding = id == F_SOURCE
         && GetWindowLongW(GetDlgItem(GetParent(d.hwndItem), F_UPDATE), GWL_STYLE) as u32 & WS_VISIBLE == 0;
-    let fg = if id == F_NAV || id == F_UPDATE || id == F_DOWNLOAD || onboarding {
+    let fg = if id == F_NAV || id == F_UPDATE || id == F_DOWNLOAD || id == F_DOWNLOAD_UBER || onboarding {
         let tone = if !enabled {
             0xa99083
         } else if pressed {
@@ -620,7 +644,8 @@ impl App {
         );
         self.filter_ui.note = self.label("", 80, 272, 808, 52);
         self.filter_ui.source = self.btn("Choose filter", F_SOURCE, 69, 478, 178);
-        self.filter_ui.download = self.btn("Update filter", F_DOWNLOAD, 253, 478, 190);
+        self.filter_ui.download = self.btn("Base", F_DOWNLOAD, 253, 478, 92);
+        self.filter_ui.download_uber = self.btn("Uber", F_DOWNLOAD_UBER, 351, 478, 92);
         self.btn("Browse…", F_BROWSE, 449, 478, 73);
         self.btn("Folder…", F_FOLDER, 524, 478, 72);
         self.filter_ui.counter = self.label("", 603, 484, 62, 24);
@@ -727,7 +752,7 @@ impl App {
             if input.is_some() {
                 "No explicit sound tiers in this filter. Update keeps the original rules and sounds."
             } else {
-                "Click Update filter to download Animori Base + sounds.\r\nOr choose a local filter; local copies stay separate."
+                "Choose Base or Uber to download official filters + sounds.\r\nOr choose a local filter; local copies stay separate."
             },
         );
         EnableWindow(
@@ -736,7 +761,9 @@ impl App {
         );
         ShowWindow(self.filter_ui.update, if input.is_some() { SW_SHOWNA } else { SW_HIDE });
         EnableWindow(self.filter_ui.download, self.filter_ui.pack_job.is_none() as i32);
-        show(self.filter_ui.download, if self.filter_ui.pack_job.is_some() {"Downloading..."} else {"Update filter"});
+        EnableWindow(self.filter_ui.download_uber, self.filter_ui.pack_job.is_none() as i32);
+        show(self.filter_ui.download, if self.filter_ui.pack_job.is_some() {"Wait..."} else {"Base"});
+        show(self.filter_ui.download_uber, if self.filter_ui.pack_job.is_some() {"Wait..."} else {"Uber"});
         let has_overrides = self.local_overrides();
         show(self.filter_ui.update, if has_overrides { "Apply my sounds" } else { "Save local copy" });
         let selected = input
@@ -774,7 +801,8 @@ impl App {
         ensure!(self.fixture && self.filter_ui.const_sample.is_none());
         ensure!(visible(self.filter_ui.source) && !visible(self.filter_ui.update)
             && window_text(self.filter_ui.source) == "Choose filter");
-        ensure!(visible(self.filter_ui.download) && window_text(self.filter_ui.download) == "Update filter" && GetDlgItem(self.root, 3010).is_null());
+        ensure!(visible(self.filter_ui.download) && window_text(self.filter_ui.download) == "Base"
+            && visible(self.filter_ui.download_uber) && window_text(self.filter_ui.download_uber) == "Uber" && GetDlgItem(self.root, 3010).is_null());
         Ok(())
     }
 
@@ -1420,8 +1448,17 @@ impl App {
         Ok(())
     }
 
-    unsafe fn begin_official_pack(&mut self) -> Result<()> {
-        if self.fixture || self.filter_ui.pack_job.is_some() {
+    unsafe fn begin_official_pack(&mut self, pack: crate::official_filter::Pack) -> Result<()> {
+        if self.filter_ui.pack_job.is_some() {
+            return Ok(());
+        }
+        self.filter_ui.pack_source_at_start = self.filter_ui.const_sample.as_ref().and_then(|i| i.source_path.clone());
+        if self.fixture {
+            let Some(test) = self.filter_ui.test.as_ref() else { return Ok(()); };
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(crate::official_filter::fixture_install(&test.folder, pack).map_err(|e|e.to_string()));
+            self.filter_ui.pack_job = Some(rx);
+            self.read_official_pack();
             return Ok(());
         }
         let configured = self.filter_ui.work.as_ref().and_then(|ws| ws.source_folder().ok().flatten())
@@ -1434,13 +1471,15 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let hwnd = self.root as isize;
         std::thread::Builder::new().name("official-filter-download".into()).spawn(move || {
-            let answer = crate::official_filter::fetch_install(&folder).map_err(|e| format!("{e:#}"));
+            let answer = crate::official_filter::fetch_install(&folder, pack).map_err(|e| format!("{e:#}"));
             if tx.send(answer).is_ok() {
                 unsafe { PostMessageW(hwnd as HWND, F_PACK_RESULT, 0, 0); }
             }
         })?;
         self.filter_ui.pack_job = Some(rx);
-        self.filter_status("Downloading the latest Animori Base filter and sounds...");
+        EnableWindow(self.filter_ui.download, 0);
+        EnableWindow(self.filter_ui.download_uber, 0);
+        self.filter_status(&format!("Downloading the latest Animori {} filter and sounds...", pack.name()));
         Ok(())
     }
 
@@ -1452,10 +1491,11 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => Err("Filter download ended unexpectedly.".into()),
         };
         self.filter_ui.pack_job = None;
+        let source_at_start = self.filter_ui.pack_source_at_start.take();
         let status = match answer {
             Ok((v, path)) => {
-                let same_or_none = self.filter_ui.const_sample.as_ref().is_none_or(|i| i.source_path.as_ref() == Some(&path));
-                if same_or_none {
+                let current = self.filter_ui.const_sample.as_ref().and_then(|i| i.source_path.as_ref());
+                if source_at_start.as_ref() == current {
                     if let Ok(input) = Input::local(&path) {
                         if let Some(ws) = self.filter_ui.work.as_mut() {
                             let _ = ws.remember_source(&input);
@@ -1463,7 +1503,7 @@ impl App {
                         self.filter_ui.const_sample = Some(input);
                     }
                 }
-                format!("Installed v{v}. In PoE 2 choose Animori Sound Pack - Official, then reload.")
+                format!("Installed v{v}. In PoE 2 choose {}, then reload.", path.file_stem().unwrap_or_default().to_string_lossy())
             }
             Err(error) => error,
         };
@@ -1538,9 +1578,9 @@ impl App {
                 }
                 return;
             }
-            F_DOWNLOAD => {
+            F_DOWNLOAD | F_DOWNLOAD_UBER => {
                 self.close_filter_sources(false);
-                self.begin_official_pack()
+                self.begin_official_pack(if id == F_DOWNLOAD_UBER { crate::official_filter::Pack::Uber } else { crate::official_filter::Pack::Base })
             }
             F_UPDATE => {
                 self.close_filter_sources(false);
@@ -2022,15 +2062,25 @@ impl App {
                 && window_text(self.filter_ui.note).contains("No explicit"),
             "Plain filter incorrectly invents tiers"
         );
-        // Fixture mode cannot install a real pack; the retired publishing command stays absent.
+        // Fixture mode installs only synthetic packs into sandbox; test the real button dispatch.
         ensure!(!GetDlgItem(self.root, F_DOWNLOAD).is_null());
         self.command(F_DOWNLOAD, BN_CLICKED as usize);
+        let official = dest.join(crate::official_filter::FILE);
+        let base_bytes = fs::read(&official)?;
+        ensure!(self.filter_ui.const_sample.as_ref().and_then(|i| i.source_path.as_ref()) == Some(&fs::canonicalize(&official)?));
+        ensure!(!GetDlgItem(self.root, F_DOWNLOAD_UBER).is_null());
+        self.command(F_DOWNLOAD_UBER, BN_CLICKED as usize);
+        let uber = dest.join(crate::official_filter::UBER_FILE);
+        ensure!(self.filter_ui.const_sample.as_ref().and_then(|i| i.source_path.as_ref()) == Some(&fs::canonicalize(&uber)?)
+                && fs::read_to_string(&uber)?.contains("AnimoriUberOfficialSounds/v1/demo.mp3")
+                && fs::read(&official)? == base_bytes
+                && self.filter_ui.status.contains("Animori Uber - Official"));
         for id in [3010] {
             ensure!(GetDlgItem(self.root, id).is_null());
             self.command(id, BN_CLICKED as usize);
         }
         ensure!(fs::read(&installed)? == before && fs::read(&source)? == new_source
-            && fs::read(&hello)? == b"untouched" && !dest.join("Animori Sound Pack - Official.filter").exists());
+            && fs::read(&hello)? == b"untouched" && official.is_file() && uber.is_file());
         self.select_local_filter(&source)?;
         ensure!(self.filter_ui.work.as_ref().unwrap().tier_sound("x") == Some("Mine.wav"));
         self.filter_ui.test = None;

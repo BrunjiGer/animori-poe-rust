@@ -28,3 +28,18 @@ Open **Animori Sound Pack → Update filter** to download the latest published A
 **Security** — The installer and payload have no Windows Authenticode signature. The updater checks this repository's immutable release metadata and SHA-256 over HTTPS. Compare manual downloads with SHA256SUMS.txt. Do not bypass an unfamiliar security warning.
 
 Animori Poe is based on [poe2pricer](https://github.com/saxe78/poe2pricer) (MIT). [Sidekick v2026.12.6](https://github.com/Sidekick-Poe/Sidekick/tree/v2026.12.6/src) was a technical and workflow reference for the independent Rust implementation. Unofficial and unaffiliated with Grinding Gear Games.
+
+
+### Base and Uber (Friend preview .55)
+
+The **Animori Sound Pack** page now has separate **Base** and **Uber** download buttons.
+Base keeps the existing immutable `animori-sound-pack-vN` channel and installs
+`Animori Sound Pack - Official.filter`. Uber uses immutable `animori-uber-filter-vN`
+releases with `Animori-Uber-Sound-Pack.json.gz`, installs
+`Animori Uber - Official.filter` and keeps its versioned audio under
+`AnimoriUberOfficialSounds/`. Selecting or updating either pack does not overwrite
+the other pack, local filters, or the active in-game filter selection. In PoE 2,
+choose the desired official filter after download.
+
+Uber uses the same anonymous GitHub checksum verification as Base. Maintainers can
+verify it through the public app's `--sound-pack-uber-public-health` command.
